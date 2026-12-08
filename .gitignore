@@ -1,11 +1,11 @@
-__pycache__/
-*.py[cod]
-
+/target
 .env
-node_modules/
-frontend/dist/
-frontend/.env.local
-frontend/.env.*.local
-
-# Usage database (USAGE_DB_PATH)
-data/
+.env.*
+!.env.example
+/data/
+*.db
+*.db-shm
+*.db-wal
+secret.key
+frontend/target
+frontend/dist

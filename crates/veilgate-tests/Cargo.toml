@@ -1,0 +1,25 @@
+[package]
+name = "veilgate-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+
+[dev-dependencies]
+veilgate-api = { path = "../veilgate-api" }
+veilgate-config = { path = "../veilgate-config" }
+axum = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wiremock = { workspace = true }
+futures-util = { workspace = true }
+tempfile = "3"
+tokio-util = "0.7"
+veilgate-tools = { path = "../veilgate-tools", features = ["demo"] }

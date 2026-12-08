@@ -1,0 +1,46 @@
+[package]
+name = "veilgate-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+veilgate-config = { path = "../veilgate-config" }
+veilgate-store = { path = "../veilgate-store" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "charset"] }
+rmcp = { version = "3", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2"
+fancy-regex = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+html-escape = "0.2"
+encoding_rs = "0.8"
+futures-util = { workspace = true }
+indexmap = "2"
+
+axum = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+
+[features]
+demo = ["dep:axum", "dep:serde", "rmcp/server", "rmcp/macros", "rmcp/transport-streamable-http-server"]
+
+[[example]]
+name = "mcp_demo_server"
+required-features = ["demo"]
+
+[dev-dependencies]
+tempfile = "3"
+axum = { workspace = true }
+tokio-util = "0.7"
+veilgate-tools = { path = ".", features = ["demo"] }

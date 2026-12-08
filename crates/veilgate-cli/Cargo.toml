@@ -1,0 +1,32 @@
+[package]
+name = "veilgate-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "veilgate"
+path = "src/main.rs"
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+veilgate-config = { path = "../veilgate-config" }
+veilgate-services = { path = "../veilgate-services" }
+veilgate-api = { path = "../veilgate-api" }
+veilgate-store = { path = "../veilgate-store" }
+veilgate-privacy = { path = "../veilgate-privacy" }
+serde_json = { workspace = true }
+serde = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

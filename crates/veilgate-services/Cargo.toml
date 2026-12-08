@@ -1,0 +1,36 @@
+[package]
+name = "veilgate-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+veilgate-config = { path = "../veilgate-config" }
+veilgate-privacy = { path = "../veilgate-privacy" }
+veilgate-providers = { path = "../veilgate-providers" }
+veilgate-routing = { path = "../veilgate-routing" }
+veilgate-tools = { path = "../veilgate-tools" }
+veilgate-store = { path = "../veilgate-store" }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+regex = { workspace = true }
+async-trait = { workspace = true }
+async-stream = "0.3"
+futures-util = { workspace = true }
+reqwest = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+indexmap = "2"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = { workspace = true }

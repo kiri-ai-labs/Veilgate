@@ -1,0 +1,41 @@
+[graph]
+all-features = false
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+  "MPL-2.0",
+  "CC0-1.0",
+]
+
+[advisories]
+yanked = "deny"
+# Each ignore is a known, reviewed finding with no fix available inside the
+# required stack. Remove the entry when the dependency allows an upgrade.
+ignore = [
+  # Bundled SQLite < 3.54 can return stale memory when a database is opened
+  # together with a crafted -wal file of another page size. It needs write
+  # access to the gateway's own data directory. sqlx-sqlite 0.8.x pins
+  # libsqlite3-sys 0.30; fixed in libsqlite3-sys 0.39 (needs a newer sqlx).
+  { id = "RUSTSEC-2026-0459", reason = "needs write access to the data directory; sqlx 0.8 pins libsqlite3-sys 0.30" },
+  # chrono / chrono-tz are unmaintained, not vulnerable. rmcp depends on
+  # chrono too, so replacing it here would not remove it from the build.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; also required by rmcp" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; follows chrono" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

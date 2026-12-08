@@ -1,0 +1,25 @@
+[package]
+name = "veilgate-privacy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+regex = { workspace = true }
+fancy-regex = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = []
+ner = []
+
+[[bench]]
+name = "redaction"
+harness = false

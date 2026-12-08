@@ -1,0 +1,18 @@
+[package]
+name = "veilgate-routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+veilgate-config = { path = "../veilgate-config" }
+veilgate-providers = { path = "../veilgate-providers" }
+veilgate-privacy = { path = "../veilgate-privacy" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }

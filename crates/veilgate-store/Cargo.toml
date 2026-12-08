@@ -1,0 +1,26 @@
+[package]
+name = "veilgate-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+veilgate-config = { path = "../veilgate-config" }
+sqlx = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+fernet = { workspace = true }
+scrypt = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,47 @@
+[package]
+name = "veilgate-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+veilgate-core = { path = "../veilgate-core" }
+veilgate-config = { path = "../veilgate-config" }
+veilgate-privacy = { path = "../veilgate-privacy" }
+veilgate-providers = { path = "../veilgate-providers" }
+veilgate-routing = { path = "../veilgate-routing" }
+veilgate-tools = { path = "../veilgate-tools" }
+veilgate-services = { path = "../veilgate-services" }
+veilgate-store = { path = "../veilgate-store" }
+axum = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust-embed = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+futures-util = { workspace = true }
+async-stream = "0.3"
+bytes = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+url = "2"
+reqwest = { workspace = true }
+mime_guess = "2"
+flate2 = "1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+wiremock = { workspace = true }
+async-trait = { workspace = true }
+tempfile = "3"
+veilgate-tools = { path = "../veilgate-tools", features = ["demo"] }
+tokio-util = "0.7"
+serde = { workspace = true }

@@ -1,14 +1,11 @@
 name: Docker image
 
-# Publishes ghcr.io/<owner>/<repo>: "latest" and "sha-…" from main, and
-# "1.2.3" / "1.2" from v1.2.3 tags. Pull requests only build (amd64), so a
-# broken image is caught before merging.
 on:
   push:
     branches: [main]
     tags: ['v*']
   pull_request:
-    paths: [Dockerfile, pyproject.toml, uv.lock, frontend/package*.json, .github/workflows/docker.yml]
+    paths: [Dockerfile, Cargo.toml, Cargo.lock, crates/**, frontend/**, .github/workflows/docker.yml]
   workflow_dispatch:
 
 permissions:
