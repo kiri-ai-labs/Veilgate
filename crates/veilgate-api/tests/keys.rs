@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Env, run};
+use common::{Env, FakeProvider, Options, run};
 use serde_json::json;
 use veilgate_store::repo::usage::UsageRecord;
 
@@ -132,7 +132,20 @@ fn local_only_keys_never_reach_the_cloud() {
 #[test]
 fn spent_budget_keeps_the_key_local() {
     run(async {
-        let env = Env::new().await;
+        let cloud = FakeProvider::with(json!({
+            "model": "gpt-4o-mini",
+            "choices": [{"message": {"content": "hello"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        }));
+        let env = Env::build(
+            Options {
+                cloud_model: "gpt-4o-mini",
+                cloud: Some(cloud),
+                ..Options::default()
+            },
+            |_| {},
+        )
+        .await;
         let created = env
             .create_key(None, json!({"monthly_budget_usd": 1.0}))
             .await;
@@ -143,6 +156,10 @@ fn spent_budget_keeps_the_key_local() {
                 .json()["provider"],
             "cloud"
         );
+        let cost = env.get_as("/v1/veilgate/whoami", key).await.json()["month_cost_usd"]
+            .as_f64()
+            .unwrap();
+        assert!(cost > 0.0 && cost < 0.001);
 
         env.store
             .record(&{
@@ -161,8 +178,40 @@ fn spent_budget_keeps_the_key_local() {
         assert_eq!(body["provider"], "local");
         assert_eq!(body["routing"]["rule"], "key.budget");
         let whoami = env.get_as("/v1/veilgate/whoami", key).await.json();
-        assert!((whoami["month_cost_usd"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((whoami["month_cost_usd"].as_f64().unwrap() - 1.5 - cost).abs() < 1e-9);
         assert_eq!(whoami["monthly_budget_usd"], 1.0);
+    });
+}
+
+#[test]
+fn missing_cloud_usage_keeps_the_estimated_charge() {
+    run(async {
+        let env = Env::build(
+            Options {
+                cloud_model: "gpt-4o-mini",
+                ..Options::default()
+            },
+            |_| {},
+        )
+        .await;
+        let created = env
+            .create_key(None, json!({"monthly_budget_usd": 1.0}))
+            .await;
+        let key = created["key"].as_str().unwrap();
+        let answer = env
+            .chat(Some(key), json!({"provider_selection": "cloud"}))
+            .await
+            .json();
+        assert_eq!(answer["provider"], "cloud");
+        let rows = env.get_as("/v1/veilgate/requests", key).await.json();
+        let row = &rows["data"][0];
+        assert_eq!(row["id"], answer["id"]);
+        assert_eq!(row["price_source"], "estimated");
+        assert!(row["cost_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(
+            env.get_as("/v1/veilgate/whoami", key).await.json()["month_cost_usd"],
+            row["cost_usd"]
+        );
     });
 }
 

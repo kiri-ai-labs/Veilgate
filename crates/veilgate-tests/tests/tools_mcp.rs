@@ -165,7 +165,20 @@ async fn failed_generation_after_a_ticket_update_does_not_replay_the_update() {
     use wiremock::matchers::body_json;
 
     let service = MockServer::start().await;
-    let stack = Stack::with(&[("TOOL_ALLOWED_HOSTS", "127.0.0.1")]).await;
+    let stack = Stack::with_routing(&[("TOOL_ALLOWED_HOSTS", "127.0.0.1")], |local, cloud| {
+        Some(json!({
+            "providers": [
+                {"name": "local", "locality": "local", "base_url": format!("{}/v1", local.uri()),
+                 "models": [{"id": "qwen"}, {"id": "backup"}]},
+                {"name": "cloud", "locality": "cloud", "base_url": format!("{}/v1", cloud.uri()),
+                 "api_key": "cloud-secret", "models": [{"id": "pro"}]}
+            ],
+            "defaults": {"local": {"provider": "local", "model": "qwen"},
+                         "cloud": {"provider": "cloud"}},
+            "analysis": {"provider": "local", "model": "qwen"}
+        }))
+    })
+    .await;
     let alice = register(&stack).await;
     let created = post(&stack, &alice, "tools", json!({
         "name": "update_ticket",
@@ -184,13 +197,12 @@ async fn failed_generation_after_a_ticket_update_does_not_replay_the_update() {
         .mount(&service)
         .await;
     mount_analysis(&stack.local).await;
-    mount_answer(&stack.local, "Must not replay").await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_string_contains("\"role\":\"tool\""))
         .respond_with(ResponseTemplate::new(500))
         .with_priority(2)
-        .mount(&stack.cloud)
+        .mount(&stack.local)
         .await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -199,7 +211,7 @@ async fn failed_generation_after_a_ticket_update_does_not_replay_the_update() {
                 .set_body_json(tool_call("update_ticket", r#"{"state":"resolved"}"#)),
         )
         .with_priority(5)
-        .mount(&stack.cloud)
+        .mount(&stack.local)
         .await;
 
     let response = post(&stack, &alice, "chat/stream", json!({
@@ -231,6 +243,9 @@ async fn failed_generation_after_a_ticket_update_does_not_replay_the_update() {
         events.iter().all(|event| event["type"] != "fallback"),
         "{wire}"
     );
-    assert!(generations(&stack.local).await.is_empty());
+    let generated = generations(&stack.local).await;
+    assert_eq!(generated.len(), 2);
+    assert!(generated.iter().all(|call| call["model"] == "qwen"));
+    assert!(generations(&stack.cloud).await.is_empty());
     service.verify().await;
 }

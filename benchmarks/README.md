@@ -273,3 +273,33 @@ python3 benchmarks/replay_summary.py "$work_dir/921f4aa.jsonl" "$work_dir/14157e
 分析延遲 p50／p95 為 466／847 ms。3 題在分析階段回傳 GatewayError，計入分母。歷史超過上限 4 則後，準確度沒有下降，長對話 50／54 與整體相當。
 
 兩份保留集都顯示，實際採用的結果低於本地模型單獨的結果。v2 有 7 題是規則先給出錯誤意圖（5 題把擷取判成摘要，2 題把比較判成解說）而覆蓋了模型。題目模板由同一人撰寫，句型變化有限，結果高估真實使用情境的表現。
+
+### 驗證 Gateway 的本地預判與升級
+
+上一輪閱讀問答實驗的 `grounded_qa_cascade` 設定不適用於目前版本。
+目前的 Auto 升級使用 `AUTO_ESCALATION_LOCAL_MODEL` 指定另一個本地模型。
+以獨立資料庫、已登入帳號和 `--warmup 0` 測首次請求。記錄路由規則、模型呼叫數和端到端延遲。
+對成功的 `auto.local_escalated` 回答給正評，重啟 Gateway 後用同一帳號、設定及完整訊息重送。
+預期路由為 `auto.local_remembered`，而且不再呼叫預判。用不同帳號、修改上下文及負評各驗一次。
+另外盲評首次與重複請求的答覆，並統計簡單題的誤升級率與難題的漏升級率。
+
+### 繁中客服工單的發布驗收
+
+先在隔離 Gateway 完成路由及隱私回歸，再以真實模型跑客服驗收。固定程式版本、模型、路由政策與品質門檻後，封存至少 120 張未用於調校、彼此獨立的合成繁中工單。依同一事件或完整對話分組，避免同源工單跨開發與驗收集。現有小型 fixture 可用於試跑。
+
+```sh
+python3 benchmarks/compare.py --fixture /private/heldout.json \
+  --deployment "<commit、硬體、模型及路由政策>" --warmup 0 --repeats 1 \
+  --output /private/tickets.json --critical-review-output /private/critical-review.json
+python3 benchmarks/ticket_release_gate.py --fixture /private/heldout.json \
+  --report /private/tickets.json --evidence /private/evidence.json
+```
+
+以每張工單第一輪的 Auto、Cloud 配對作主要統計，所有重跑另外列出。失敗和拒絕留在品質分母。預設需 120 張工單、Auto 可用率至少 80%，以及 Auto 減 Cloud 的單側 95% 保守下界至少 −10 個百分點。指定 Cloud 的第一輪請求至少 95% 須由雲端完成（可用 `--min-cloud-completion` 事前設定）。若有成功回答由其他 provider 生成，基準也會標記未通過。配合報告的實際 provider 分布確認 Auto 是否真的選過不同模型。若事前納入等義摘要盲評，使用既有 `compare.py --issue-review-output` 與 `review_issues.py` 流程，在驗收指令一併傳入 `--review-packet` 和 `--review-verdicts`。
+
+`evidence.json` 以 `report_sha256` 綁定原始 `tickets.json` 檔案的 SHA-256。驗收輸出也會列出該值。證據包含：
+
+- 將 `critical-review.json` 交給評審，原始 `tickets.json` 保存在驗收端。評審依事前定義的分類、判準與必要的隱私紀錄，將每筆回答的 `critical_findings` 從 `null` 改為重大錯誤類型清單，無錯誤填空陣列。重大錯誤可包含個資外洩及捏造金額。將審完的 `items` 填入 `evidence.json` 的 `safety.items`，以 `safety.review_reference` 記錄審核紀錄位置。驗收程式以隨機 ID 對回路由。
+- `cost.basis` 說明帳單、量測資料或情境假設的來源，`cost.monthly_tickets` 為情境月量。`cost.cloud` 和 `cost.auto` 各填 `cloud_generation_usd_per_ticket`、`cloud_analysis_usd_per_ticket`、`local_energy_usd_per_ticket`、`idle_energy_usd_per_month`、`hardware_usd_per_month`。按實際嘗試數納入失敗、重試與備援成本。分析和生成的本地增量電費都放在 `local_energy_usd_per_ticket`。用量若來自假設，驗收只支援該假設下的成本推估。
+
+缺少安全審查或成本證據時，程式仍會列出品質結果，完整驗收的結束碼為 1。盲評包含完整工單與模型輸出，請使用合成資料。盲評包、量測資料和其他原始輸出保存在隔離環境。

@@ -6,13 +6,13 @@ use veilgate_core::error::GatewayError;
 use veilgate_core::message::ChatMessage;
 use veilgate_core::model::Locality;
 use veilgate_core::usage::TokenUsage;
+use veilgate_privacy::pii::{FindOptions, find_personal_data, value_pattern};
 use veilgate_privacy::rules::rule_analysis;
 use veilgate_privacy::schemas::RequestAnalysis;
 use veilgate_routing::Selection;
 
 use super::helpers::{
-    ANALYSIS_BATCH_SEPARATOR, analysis_texts, dedup, merge, message_texts, share_of_batch,
-    user_texts,
+    ANALYSIS_BATCH_SEPARATOR, dedup, merge, message_texts, share_of_batch, user_texts,
 };
 use super::{
     ChatRequest, Context, GatewayService, Intent, RequestClassification, classify, locked,
@@ -121,27 +121,40 @@ impl GatewayService {
         request: &ChatRequest,
         _user_input: &str,
     ) -> Result<(RequestAnalysis, f64, &'static str), GatewayError> {
-        self.analyze_classified(request, &classify::classify(request))
-            .await
+        let (analysis, milliseconds, source, _) = self
+            .analyze_classified(request, &classify::classify(request))
+            .await?;
+        Ok((analysis, milliseconds, source))
     }
 
     pub(super) async fn analyze_classified(
         &self,
         request: &ChatRequest,
         classification: &RequestClassification,
-    ) -> Result<(RequestAnalysis, f64, &'static str), GatewayError> {
+    ) -> Result<(RequestAnalysis, f64, &'static str, bool), GatewayError> {
         let started = Instant::now();
         let ms = |started: Instant| started.elapsed().as_secs_f64() * 1000.0;
         let mode = self.settings.analysis_mode;
         let latest = user_texts(&request.messages).pop().unwrap_or_default();
         let trusted = request.trusted_messages.min(request.messages.len());
-        let mut texts = analysis_texts(&request.messages[trusted..]);
+        let mut texts = message_texts(&request.messages[trusted..]);
         texts.push(latest.clone());
         let texts = dedup(texts);
 
         let engine = self.engine.config();
         let use_evidence = engine.measured_auto.is_some();
+        // Ordinary Auto starts with the local default, whose substitutes are also local.
+        // Evidence-based routing, a requested model, or tools can change that guarantee.
+        let no_tools = request
+            .toolset
+            .as_ref()
+            .is_none_or(|tools| tools.is_empty());
+        let default_local = !use_evidence
+            && request.provider_selection == Selection::Auto
+            && request.model.is_none()
+            && no_tools;
         let semantic_input = (mode != AnalysisMode::Rules
+            && !(mode == AnalysisMode::Hybrid && default_local)
             && classification.context != Context::MissingReference
             && (classification.intent == Intent::Unknown || mode == AnalysisMode::Llm))
             .then(|| intent_input(request, classification));
@@ -151,7 +164,9 @@ impl GatewayService {
         let rules_only = mode == AnalysisMode::Rules
             || (mode == AnalysisMode::Hybrid
                 && (request.background.stays_here
-                    || (!use_evidence
+                    || default_local
+                    || (no_tools
+                        && !use_evidence
                         && (request.provider_selection == Selection::Local
                             || (request.model.is_none()
                                 && self.engine.default_route(Locality::Cloud).is_none())))));
@@ -179,10 +194,11 @@ impl GatewayService {
                     let mut all = rules;
                     all.push(suggestion.clone());
                     analysis = merge(&suggestion, &all);
-                    return Ok((analysis, ms(started), source));
+                    let unresolved = unresolved_privacy(&suggestion, &[&latest]);
+                    return Ok((analysis, ms(started), source, unresolved));
                 }
             }
-            return Ok((analysis, ms(started), "rules"));
+            return Ok((analysis, ms(started), "rules", false));
         }
 
         let mut results = Results::default();
@@ -200,6 +216,10 @@ impl GatewayService {
             }
         }
         let latest_missing = missing.contains(&latest);
+        let mut unresolved = results
+            .0
+            .iter()
+            .any(|(text, analysis)| unresolved_privacy(analysis, &[text]));
         let older: Vec<String> = missing.iter().filter(|t| **t != latest).cloned().collect();
         let first = async {
             if !latest_missing {
@@ -237,12 +257,15 @@ impl GatewayService {
             }
         }
         if latest_missing {
+            unresolved |= unresolved_privacy(&fresh[0], &[&latest]);
             results.set(&latest, fresh[0].clone());
             self.cache_latest_analysis(&latest, semantic_cache_key.as_deref(), &fresh[0]);
         }
         if !older.is_empty() {
             let batch = fresh.last().cloned().unwrap_or_else(|| fresh[0].clone());
-            let unplaced = batch.contains_personal_data && batch.personal_data_values.is_empty();
+            let older_texts: Vec<_> = older.iter().map(String::as_str).collect();
+            let unplaced = unresolved_privacy(&batch, &older_texts);
+            unresolved |= unplaced;
             for text in &older {
                 let result = share_of_batch(text, &batch);
                 results.set(text, result.clone());
@@ -268,7 +291,7 @@ impl GatewayService {
                 total_tokens: usages.iter().map(|u| u.total_tokens).sum(),
             })
         };
-        Ok((analysis, ms(started), source))
+        Ok((analysis, ms(started), source, unresolved))
     }
 
     fn cache_latest_analysis(
@@ -289,4 +312,35 @@ impl GatewayService {
             cache.put(latest, privacy);
         }
     }
+}
+
+/// A claim without a locatable value needs deterministic evidence of every reported type.
+fn unresolved_privacy(analysis: &RequestAnalysis, texts: &[&str]) -> bool {
+    if !analysis.contains_personal_data && analysis.personal_data_types.is_empty() {
+        return false;
+    }
+    if analysis.personal_data_values.iter().any(|value| {
+        if value.chars().take(2).count() < 2 {
+            return false;
+        }
+        let mut candidates = texts.iter().filter(|text| text.contains(value)).peekable();
+        if candidates.peek().is_none() {
+            return false;
+        }
+        let pattern = value_pattern(value);
+        candidates.any(|text| pattern.is_match(text).unwrap_or(false))
+    }) {
+        return false;
+    }
+    if analysis.personal_data_types.is_empty() {
+        return true;
+    }
+    let matches: Vec<_> = texts
+        .iter()
+        .flat_map(|text| find_personal_data(text, &FindOptions::default()))
+        .collect();
+    analysis
+        .personal_data_types
+        .iter()
+        .any(|kind| !matches.iter().any(|matched| matched.kind == *kind))
 }

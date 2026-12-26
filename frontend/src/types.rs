@@ -302,9 +302,9 @@ pub enum SyncStatus {
 pub struct DailyUsage {
     pub day: String,
     #[serde(default)]
-    pub requests: u64,
+    pub completed_local: u64,
     #[serde(default)]
-    pub cloud: u64,
+    pub completed_cloud: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Default)]
@@ -439,7 +439,7 @@ impl RouteInfo {
             provider: Some(result.provider()),
             model: result.model.clone(),
             reason: routing.reason.clone(),
-            pii: Some(PiiState::from_result(result)),
+            pii: (result.stopped != Some(true)).then(|| PiiState::from_result(result)),
             analysis_source: routing.analysis_source.clone(),
             failed: routing.failed(),
             injection_signals: routing.injection_signals.clone().unwrap_or_default(),
@@ -503,6 +503,15 @@ impl SettingsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_partial_answer_has_no_completed_privacy_result() {
+        let partial = ChatResult {
+            stopped: Some(true),
+            ..ChatResult::default()
+        };
+        assert!(RouteInfo::from_result(&partial).pii.is_none());
+    }
 
     fn conversation(turns: &[&str], covered: Option<usize>) -> Conversation {
         Conversation {

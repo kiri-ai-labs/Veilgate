@@ -192,9 +192,35 @@ fn of_equally_good_ones_the_cheapest_answers() {
         let answer = setup.ask(Selection::Cloud, EXPLAIN).await;
         assert_eq!(answer.content, "pro");
         assert_eq!(answer.routing.rule.as_deref(), Some("auto.learned"));
-        // Leaving answers alone speaks for a model too, only less.
+        // Displaying unrated answers does not change the default model.
         setup.history("large", "explain", 1.0, None, 25).await;
+        assert_eq!(setup.auto(EXPLAIN).await, "small");
+    });
+}
+
+#[test]
+fn typical_latency_breaks_ties_and_p95_still_controls_standing() {
+    run(async {
+        let setup = Setup::new().await;
+        let timed = |ms| move |record: &mut UsageRecord| record.first_text_ms = Some(ms);
+        setup
+            .past("small", "explain", 1.0, Some(1), 6, timed(300.0))
+            .await;
+        setup
+            .past("large", "explain", 1.0, Some(1), 5, timed(120.0))
+            .await;
+        setup
+            .past("large", "explain", 1.0, Some(1), 1, timed(2500.0))
+            .await;
+
+        assert_eq!(setup.ability("large").await["standing"], "good");
         assert_eq!(setup.auto(EXPLAIN).await, "large");
+
+        setup
+            .past("large", "explain", 1.0, Some(1), 1, timed(6000.0))
+            .await;
+        assert_eq!(setup.ability("large").await["standing"], "weak");
+        assert_eq!(setup.auto(EXPLAIN).await, "small");
     });
 }
 

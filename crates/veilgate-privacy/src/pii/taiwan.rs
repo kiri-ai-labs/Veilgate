@@ -43,8 +43,8 @@ pub fn is_valid_resident_certificate(value: &str) -> bool {
     if chars.len() < 2 {
         return false;
     }
-    if digit_value(chars[1]).is_some() {
-        return matches!(chars[1], '8' | '9') && is_valid_taiwan_id(value);
+    if let Some(category) = digit_value(chars[1]) {
+        return matches!(category, 8 | 9) && is_valid_taiwan_id(value);
     }
     let (Some(checksum), Some(gender)) = (letter_checksum(chars[0]), id_code(chars[1])) else {
         return false;

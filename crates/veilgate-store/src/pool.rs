@@ -153,9 +153,11 @@ impl Store {
                 }
             }
         }
-        sqlx::query("CREATE INDEX IF NOT EXISTS requests_user_id ON requests (user_id)")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS requests_user_created_at ON requests (user_id, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "CREATE UNIQUE INDEX IF NOT EXISTS users_oidc_subject \
              ON users (oidc_subject) WHERE oidc_subject IS NOT NULL",

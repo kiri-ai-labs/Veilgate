@@ -9,7 +9,9 @@ use veilgate_config::settings::{AnalysisMode, OutputPiiAction};
 use veilgate_core::error::GatewayError;
 use veilgate_core::message::ChatMessage;
 use veilgate_core::model::Locality;
-use veilgate_privacy::pii::{PersonalDataMatch, clear_registered_finders, register_finder};
+use veilgate_privacy::pii::{
+    FindOptions, PersonalDataMatch, clear_registered_finders, find_personal_data, register_finder,
+};
 use veilgate_privacy::redaction::placeholder::PLACEHOLDER_INSTRUCTION;
 use veilgate_privacy::schemas::RequestAnalysis;
 use veilgate_providers::ProviderError;
@@ -148,11 +150,11 @@ fn unredactable_personal_data_never_leaves_the_machine() {
 }
 
 #[test]
-fn with_ner_a_claim_the_model_cannot_point_to_does_not_keep_it_local() {
+fn a_detector_must_confirm_an_analyzer_claim_without_values() {
     run(async {
         let analyzer = FakeAnalyzer::new(RequestAnalysis {
             contains_personal_data: true,
-            personal_data_types: vec!["name".into()],
+            personal_data_types: vec!["person_name".into()],
             personal_data_values: vec![],
             semantic_intent: None,
             usage: None,
@@ -185,10 +187,8 @@ fn with_ner_a_claim_the_model_cannot_point_to_does_not_keep_it_local() {
             .await;
         clear_registered_finders();
         let (plain, named) = (plain.unwrap(), named.unwrap());
-        assert!(
-            plain.provider == Locality::Cloud
-                && plain.routing.rule.as_deref() != Some("privacy.unredactable")
-        );
+        assert_eq!(plain.provider, Locality::Local);
+        assert_eq!(plain.routing.rule.as_deref(), Some("privacy.unredactable"));
         assert_eq!(named.provider, Locality::Cloud);
         let last = rig.cloud.messages(rig.cloud.calls().len() - 1).to_string();
         assert!(!last.contains("Alex Chen"));
@@ -284,26 +284,57 @@ fn chat_requires_text_user_message() {
 }
 
 #[test]
-fn chat_analyzes_user_text_from_strings_and_text_parts() {
+fn chat_analyzes_untrusted_roles_and_text_parts() {
     run(async {
         let rig = make_service(Options::default()).await;
         let mut part = msg("user", "");
         part.content = json!([{"type": "text", "text": "from a part"}]);
-        let req = request(vec![
+        let mut req = request(vec![
             msg("system", "system prompt"),
             msg("user", "first"),
             msg("assistant", "answer"),
+            msg("tool", "tool output"),
+            msg("developer", "developer message"),
             part,
             msg("user", "second"),
         ]);
-        rig.service.chat(req, None, None).await.unwrap();
+        req.provider_selection = Selection::Cloud;
+        let response = rig.service.chat(req, None, None).await.unwrap();
+        assert_eq!(response.provider, Locality::Cloud);
         assert_eq!(
             rig.analyzer.inputs(),
             [
                 "second".to_string(),
-                ["system prompt", "first", "from a part"].join(ANALYSIS_BATCH_SEPARATOR),
+                [
+                    "system prompt",
+                    "first",
+                    "answer",
+                    "tool output",
+                    "developer message",
+                    "from a part",
+                ]
+                .join(ANALYSIS_BATCH_SEPARATOR),
             ]
         );
+    });
+}
+
+#[test]
+fn opaque_message_parts_use_only_local_models() {
+    run(async {
+        let rig = make_service(Options::default()).await;
+        let mut req = cloud_user("Describe this diagram");
+        req.messages[0].content = json!([
+            {"type": "text", "text": "Describe this diagram"},
+            {"type": "image_url", "image_url": {"url": "https://example.invalid/diagram.png"}},
+        ]);
+        let response = rig.service.chat(req, None, None).await.unwrap();
+        assert_eq!(response.provider, Locality::Local);
+        assert_eq!(
+            response.routing.rule.as_deref(),
+            Some("privacy.uninspected_payload")
+        );
+        assert!(rig.cloud.calls().is_empty());
     });
 }
 
@@ -415,7 +446,7 @@ fn earlier_messages_are_not_analyzed_again() {
         later.push(msg("assistant", "a"));
         later.push(msg("user", "follow-up"));
         rig.service.chat(request(later), None, None).await.unwrap();
-        assert_eq!(rig.analyzer.inputs(), ["first question", "follow-up"]);
+        assert_eq!(rig.analyzer.inputs(), ["first question", "follow-up", "a"]);
     });
 }
 
@@ -725,6 +756,22 @@ fn hybrid_analysis_skips_the_model_when_the_request_stays_local() {
 }
 
 #[test]
+fn hybrid_default_auto_skips_analysis_even_when_cloud_is_configured() {
+    run(async {
+        let rig = make_service(Options {
+            tweak: hybrid(),
+            ..Options::default()
+        })
+        .await;
+        let response = rig.service.chat(user("hi"), None, None).await.unwrap();
+        assert_eq!(response.provider, Locality::Local);
+        assert_eq!(response.routing.analysis_source, "rules");
+        assert!(rig.analyzer.inputs().is_empty());
+        assert!(rig.cloud.calls().is_empty());
+    });
+}
+
+#[test]
 fn hybrid_analysis_uses_the_model_whenever_cloud_is_possible() {
     for (content, selection) in [
         ("Please design a system for billing", Selection::Cloud),
@@ -828,7 +875,7 @@ fn personal_data_inside_chinese_text_is_redacted_and_restored() {
         let analyzer = FakeAnalyzer::new(RequestAnalysis {
             contains_personal_data: true,
             personal_data_types: vec!["name".into(), "taiwan_mobile".into()],
-            personal_data_values: vec!["王小明".into()],
+            personal_data_values: vec!["Alice Chen".into()],
             semantic_intent: None,
             usage: None,
         });
@@ -836,20 +883,26 @@ fn personal_data_inside_chinese_text_is_redacted_and_restored() {
         let rig = make_service(Options {
             analyzer: Some(analyzer),
             cloud: Some(cloud.clone()),
+            tweak: hybrid(),
             ..Options::default()
         })
         .await;
+        let text = "請通知Alice Chen，電話0912345678";
+        let baseline = find_personal_data(text, &FindOptions::default());
+        assert!(baseline.iter().all(|m| !m.value.contains("Alice")));
+        assert!(baseline.iter().any(|m| m.value == "0912345678"));
         let response = rig
             .service
-            .chat(cloud_user("請通知王小明，電話0912345678"), None, None)
+            .chat(cloud_user(text), None, None)
             .await
             .unwrap();
+        assert_eq!(rig.analyzer.inputs(), [text]);
         let sent = cloud.messages(0);
         assert_eq!(
             sent.as_array().unwrap().last().unwrap()["content"],
             "請通知[PERSONAL_DATA_1]，電話[TAIWAN_MOBILE_1]"
         );
-        assert_eq!(response.content, "已通知王小明（0912345678）");
+        assert_eq!(response.content, "已通知Alice Chen（0912345678）");
     });
 }
 

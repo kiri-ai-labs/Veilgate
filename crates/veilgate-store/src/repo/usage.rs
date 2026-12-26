@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 
-use super::{month_start, now, row_to_map};
+use super::{now, row_to_map};
 use crate::error::Result;
 use crate::pool::Store;
 
@@ -193,33 +193,23 @@ impl Store {
         rating: i64,
         scope: Scope<'_>,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
-        let exists = sqlx::query(&format!(
-            "SELECT 1 FROM requests WHERE id = ? AND {}",
-            scope_sql("")
-        ))
-        .bind(request_id)
-        .bind(scope.api_key_id)
-        .bind(scope.api_key_id)
-        .bind(scope.user_id)
-        .bind(scope.user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if exists.is_none() {
-            return Ok(false);
-        }
-        sqlx::query(
-            "INSERT INTO feedback (request_id, rating, created_at) VALUES (?, ?, ?) \
+        let updated = sqlx::query(&format!(
+            "INSERT INTO feedback (request_id, rating, created_at) \
+             SELECT id, ?, ? FROM requests WHERE id = ? AND {} \
              ON CONFLICT (request_id) DO UPDATE SET rating = excluded.rating, \
              created_at = excluded.created_at",
-        )
-        .bind(request_id)
+            scope_sql("")
+        ))
         .bind(rating)
         .bind(now())
-        .execute(&mut *tx)
+        .bind(request_id)
+        .bind(scope.api_key_id)
+        .bind(scope.api_key_id)
+        .bind(scope.user_id)
+        .bind(scope.user_id)
+        .execute(&self.pool)
         .await?;
-        tx.commit().await?;
-        Ok(true)
+        Ok(updated.rows_affected() > 0)
     }
 
     /// Notes that an answer was not good enough and is asked for again.
@@ -307,7 +297,9 @@ impl Store {
             .await?;
         let daily = sqlx::query(&format!(
             "SELECT date(created_at + ?, 'unixepoch') AS day, COUNT(*) AS requests, \
-             COALESCE(SUM(provider = 'cloud'), 0) AS cloud \
+             COALESCE(SUM(provider = 'cloud'), 0) AS cloud, \
+             COALESCE(SUM(status = 'ok' AND provider = 'local'), 0) AS completed_local, \
+             COALESCE(SUM(status = 'ok' AND provider = 'cloud'), 0) AS completed_cloud \
              FROM requests WHERE created_at >= ? AND {plain} GROUP BY day ORDER BY day"
         ))
         .bind(offset)
@@ -482,27 +474,5 @@ impl Store {
                 item
             })
             .collect())
-    }
-
-    pub async fn month_spend(&self, key_id: &str) -> Result<f64> {
-        Ok(sqlx::query_scalar(
-            "SELECT CAST(COALESCE(SUM(cost_usd), 0) AS REAL) FROM requests \
-             WHERE api_key_id = ? AND created_at >= ?",
-        )
-        .bind(key_id)
-        .bind(month_start())
-        .fetch_one(&self.pool)
-        .await?)
-    }
-
-    pub async fn user_month_spend(&self, user_id: &str) -> Result<f64> {
-        Ok(sqlx::query_scalar(
-            "SELECT CAST(COALESCE(SUM(cost_usd), 0) AS REAL) FROM requests \
-             WHERE user_id = ? AND created_at >= ?",
-        )
-        .bind(user_id)
-        .bind(month_start())
-        .fetch_one(&self.pool)
-        .await?)
     }
 }

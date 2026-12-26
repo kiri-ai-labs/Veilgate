@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Run the same synthetic tickets through each gateway provider selection."""
+"""Compare the same ticket or reading-comprehension cases across gateway routes."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import re
+import secrets
 import subprocess
 import time
+import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -26,6 +30,12 @@ PROMPT = (
 )
 POLICY_ERRORS = {"PolicyViolation", "PrivacyRedaction"}
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens")
+KINDS = ("ticket", "qa")
+QA_SLICES = ("short", "long")
+CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+QA_TOKEN = re.compile(r"[-+]?\d+(?:[.,:/-]\d+)*%?" + f"|[{CJK}]|[^\\W_{CJK}]+")
+QA_PAIRS = (("local", "cloud"), ("auto", "local"), ("auto", "cloud"))
+QA_NO_ANSWER = "資料不足"
 
 
 def http(base, path, body=None):
@@ -63,10 +73,81 @@ def score_answer(content, expected):
     }
 
 
-def validate_cases(cases):
+def qa_tokens(text):
+    return QA_TOKEN.findall(unicodedata.normalize("NFKC", text).casefold())
+
+
+def lenient_qa_match(content, references):
+    text = re.sub(r"\*\*|^#+.*$", "", content if isinstance(content, str) else "", flags=re.M).strip()
+    answer = qa_tokens(text.split("\n")[0] if text else "")
+
+    def inside(short, long):
+        return any(long[i:i + len(short)] == short for i in range(len(long) - len(short) + 1))
+
+    for reference in references:
+        expected = qa_tokens(reference)
+        if expected and answer and (
+            (inside(expected, answer) and len(answer) - len(expected) <= 4)
+            or (inside(answer, expected) and len(expected) - len(answer) <= 1)
+        ):
+            return True
+    return False
+
+
+def score_qa(content, references):
+    answer = qa_tokens(content if isinstance(content, str) else "")
+    f1 = 0.0
+    for reference in references:
+        expected = qa_tokens(reference)
+        common = sum((Counter(answer) & Counter(expected)).values())
+        if common:
+            precision, recall = common / len(answer), common / len(expected)
+            f1 = max(f1, 2 * precision * recall / (precision + recall))
+    return {
+        "exact_match": any(answer == qa_tokens(reference) for reference in references),
+        "f1": f1,
+        "answer_empty": not answer,
+        "answer_tokens": len(answer),
+        "lenient_match": lenient_qa_match(content, references),
+    }
+
+
+def passed(row):
+    return row.get("exact_match", row.get("quality_fields") == len(FIELDS))
+
+
+def validate_qa(case):
+    if {"ticket", "messages", "expected"} & set(case):
+        raise ValueError(f"{case['id']}: QA cases use context, question and references")
+    if case.get("slice") not in QA_SLICES:
+        raise ValueError(f"{case['id']}: slice must be short or long")
+    for field in ("context", "question"):
+        if not isinstance(case.get(field), str) or not case[field].strip():
+            raise ValueError(f"{case['id']}: {field} must be nonempty text")
+    if "history" in case and (
+        not isinstance(case["history"], list) or not case["history"] or any(
+            not isinstance(message, dict) or message.get("role") != ("user" if i % 2 == 0 else "assistant")
+            or not isinstance(message.get("content"), str) or not message["content"].strip()
+            for i, message in enumerate(case["history"])
+        )
+    ):
+        raise ValueError(f"{case['id']}: invalid QA history")
+    references = case.get("references")
+    if case.get("scenario") == "unanswerable" and references == [QA_NO_ANSWER]:
+        return
+    if not isinstance(references, list) or not references or not all(
+        isinstance(item, str) and qa_tokens(item) and item in case["context"] for item in references
+    ):
+        raise ValueError(f"{case['id']}: references must be nonempty passage substrings")
+
+
+def validate_cases(cases, kind="ticket"):
     if not cases or len({case["id"] for case in cases}) != len(cases):
         raise ValueError("fixture must contain cases with distinct IDs")
     for case in cases:
+        if kind == "qa":
+            validate_qa(case)
+            continue
         if ("ticket" in case) == ("messages" in case):
             raise ValueError(f"{case['id']}: supply either ticket or messages")
         messages = case_messages(case, "")
@@ -88,7 +169,12 @@ def validate_cases(cases):
                 raise ValueError(f"{case['id']}: invalid expected value for {field}")
 
 
-def case_messages(case, prompt):
+def case_messages(case, prompt, kind="ticket"):
+    if kind == "qa":
+        return [
+            *case.get("history", []),
+            {"role": "user", "content": f"{prompt}段落：\n{case['context']}\n\n問題：{case['question']}"},
+        ]
     if "ticket" in case:
         return [{"role": "user", "content": prompt + case["ticket"]}]
     messages = case["messages"]
@@ -98,12 +184,14 @@ def case_messages(case, prompt):
     return [*messages[:-1], {**latest, "content": prompt + latest["content"]}]
 
 
-def request_case(base, mode, case, repeat, prompt=PROMPT, *, save_answers=False, review_issues=False):
-    messages = case_messages(case, prompt)
+def request_case(base, mode, case, repeat, prompt=PROMPT, *, kind="ticket", save_answers=False, review_issues=False):
+    messages = case_messages(case, prompt, kind)
     row = {
         "mode": mode, "case": case["id"], "repeat": repeat,
         "history_messages": len(messages) - 1, "outcome": "failed", "generation_attempts": [],
     }
+    if kind == "qa":
+        row["slice"] = case["slice"]
     started = time.monotonic()
     attempt = None
     stage = "request"
@@ -129,10 +217,13 @@ def request_case(base, mode, case, repeat, prompt=PROMPT, *, save_answers=False,
                     row["classification_ms"] = event["classification_ms"]
                     row["gateway_analysis_ms"] = event.get("analysis_ms")
                 if event["type"] == "routed":
-                    row["initial_provider"] = event.get("provider")
-                    row["candidate_assessments"] = event.get("candidate_assessments")
+                    row.setdefault("initial_provider", event.get("provider"))
+                    if "candidate_assessments" in event:
+                        row["candidate_assessments"] = event["candidate_assessments"]
                 if event["type"] == "generation_started":
                     stage = "generation"
+                    if attempt is not None and "duration_ms" not in attempt:
+                        attempt["duration_ms"] = elapsed - attempt["started_ms"]
                     row["configured_model"] = event.get("model")
                     attempt = {
                         "provider": event.get("provider"), "provider_name": event.get("provider_name"),
@@ -171,11 +262,25 @@ def request_case(base, mode, case, repeat, prompt=PROMPT, *, save_answers=False,
                         outcome = "route_mismatch"
                 usage = result.get("usage") or {}
                 performance = result.get("performance") or {}
-                if attempt is not None:
-                    attempt.update(
-                        outcome="completed", duration_ms=elapsed - attempt["started_ms"],
+                probe = routing.get("grounded_qa_probe") or {}
+                final_attempt = attempt
+                if probe.get("escalation_attempted") and len(row["generation_attempts"]) == 2:
+                    local_attempt, second_attempt = row["generation_attempts"]
+                    local_attempt.update(outcome="completed", usage=probe.get("usage"))
+                    if not probe.get("escalation_selected"):
+                        second_attempt.update(
+                            outcome="timed_out" if probe.get("escalation_timed_out") else "not_selected",
+                            duration_ms=elapsed - second_attempt["started_ms"],
+                            usage=probe.get("unselected_usage"),
+                        )
+                        final_attempt = local_attempt
+                if final_attempt is not None:
+                    finalized_ms = final_attempt.get("duration_ms", elapsed - final_attempt["started_ms"])
+                    final_attempt.update(
+                        outcome="completed", duration_ms=finalized_ms,
                         usage=usage.get("generation"),
                     )
+                    row["configured_model"] = final_attempt.get("model")
                 row.update(
                     outcome=outcome,
                     request_id=result["id"],
@@ -191,8 +296,18 @@ def request_case(base, mode, case, repeat, prompt=PROMPT, *, save_answers=False,
                     gateway_generation_ms=performance.get("generation_ms"),
                     gateway_total_ms=performance.get("total_ms"),
                 )
-                row.update(score_answer(result["content"], case["expected"]))
-                if review_issues and row["json_parsed"] and not row["field_matches"]["issue"]:
+                if kind == "qa":
+                    row.update(score_qa(result["content"], case["references"]))
+                    answer = result["content"] or ""
+                    row["qa_answer_in_passage"] = bool(answer.strip()) and answer.strip() in case["context"]
+                    row["qa_abstained"] = qa_tokens(answer) == qa_tokens(QA_NO_ANSWER)
+                    if routing.get("grounded_answer_check"):
+                        row["grounded_answer_check"] = routing["grounded_answer_check"]
+                    if routing.get("grounded_qa_probe"):
+                        row["grounded_qa_probe"] = routing["grounded_qa_probe"]
+                else:
+                    row.update(score_answer(result["content"], case["expected"]))
+                if review_issues and row.get("json_parsed") and not row["field_matches"]["issue"]:
                     value = json.loads(result["content"])
                     issue = value.get("issue") if isinstance(value, dict) else None
                     if isinstance(issue, str) and issue.strip():
@@ -241,7 +356,7 @@ def percentile(rows, field, quantile):
     return values[math.ceil(len(values) * quantile) - 1] if values else None
 
 
-def summarize(rows):
+def summarize(rows, kind="ticket"):
     trials = {}
     for row in rows:
         pair = (row["case"], row["repeat"])
@@ -265,12 +380,12 @@ def summarize(rows):
             "policy_redirected_rate": counts["policy_redirected"] / len(group),
             "answered_by": {side: sum(row.get("provider") == side for row in group) for side in MODES[:2]},
             "fallbacks": sum(bool(row.get("fallback_from")) for row in group),
-            "quality": summarize_quality(group),
-            "paired_quality": summarize_quality(paired),
+            "quality": summarize_qa(group) if kind == "qa" else summarize_quality(group),
+            "paired_quality": summarize_qa(paired) if kind == "qa" else summarize_quality(paired),
             "paired_count": len(paired),
             "paired_quality_fields_fraction": (
                 sum(row["quality_fields"] for row in paired) / (len(paired) * len(FIELDS))
-                if paired else None
+                if paired and kind == "ticket" else None
             ),
             "paired_latency_ms": {
                 field: {
@@ -279,9 +394,14 @@ def summarize(rows):
                     "p95": percentile(paired, field, .95),
                 } for field in ("first_text_ms", "total_ms", "gateway_first_text_ms", "gateway_total_ms")
             },
-            "cost": summarize_cost(group),
+            "cost": summarize_cost(group, kind),
         }
-    return {
+        if kind == "qa":
+            groups[mode]["quality_by_slice"] = {
+                name: summarize_qa([row for row in group if row.get("slice") == name]) for name in QA_SLICES
+            }
+            groups[mode]["routes"] = route_counts(group)
+    summary = {
         "trial_count": len(trials),
         "paired_trial_count": len(common),
         "excluded_trial_count": len(trials) - len(common),
@@ -289,6 +409,63 @@ def summarize(rows):
         "paired_case_ids": sorted({case for case, _ in common}),
         "groups": groups,
     }
+    if kind == "qa":
+        summary["paired_comparison"] = paired_qa(rows, common)
+    return summary
+
+
+def summarize_qa(rows):
+    scored = [row for row in rows if "exact_match" in row]
+    exact = sum(row["exact_match"] for row in scored)
+    f1 = math.fsum(row["f1"] for row in scored)
+    return {
+        "requests": len(rows),
+        "answered": len(scored),
+        "answered_by_outcome": dict(Counter(row["outcome"] for row in scored)),
+        "unanswered_by_outcome": dict(Counter(row["outcome"] for row in rows if "exact_match" not in row)),
+        "empty_answers": sum(row["answer_empty"] for row in scored),
+        "exact_matches": exact,
+        "exact_match_rate_all_requests": exact / len(rows) if rows else None,
+        "exact_match_rate_answered": exact / len(scored) if scored else None,
+        "f1_sum": f1,
+        "f1_mean_all_requests": f1 / len(rows) if rows else None,
+        "f1_mean_answered": f1 / len(scored) if scored else None,
+    }
+
+
+def route_counts(rows):
+    return {
+        "initial_provider": dict(Counter(row.get("initial_provider") or "none" for row in rows)),
+        "final_provider": dict(Counter(row.get("provider") or "none" for row in rows)),
+        "final_model": dict(Counter(
+            f"{row.get('provider_name') or 'none'}/{row.get('model') or 'none'}" for row in rows
+        )),
+        "rule": dict(Counter(row.get("rule") or "none" for row in rows)),
+    }
+
+
+def paired_qa(rows, common):
+    trials = {}
+    for row in rows:
+        if (row["case"], row["repeat"]) in common:
+            trials.setdefault((row["case"], row["repeat"]), {})[row["mode"]] = row
+    comparison = {}
+    for first, second in QA_PAIRS:
+        pairs = [(modes[first], modes[second]) for modes in trials.values()]
+        comparison[f"{first}_vs_{second}"] = {
+            "pairs": len(pairs),
+            "exact_match_both": sum(a["exact_match"] and b["exact_match"] for a, b in pairs),
+            "exact_match_first_only": sum(a["exact_match"] and not b["exact_match"] for a, b in pairs),
+            "exact_match_second_only": sum(b["exact_match"] and not a["exact_match"] for a, b in pairs),
+            "exact_match_neither": sum(not a["exact_match"] and not b["exact_match"] for a, b in pairs),
+            "f1_first_higher": sum(a["f1"] > b["f1"] for a, b in pairs),
+            "f1_second_higher": sum(b["f1"] > a["f1"] for a, b in pairs),
+            "f1_ties": sum(a["f1"] == b["f1"] for a, b in pairs),
+            "f1_mean_difference": (
+                math.fsum(a["f1"] - b["f1"] for a, b in pairs) / len(pairs) if pairs else None
+            ),
+        }
+    return comparison
 
 
 def summarize_quality(rows):
@@ -312,12 +489,16 @@ def summarize_quality(rows):
     }
 
 
-def summarize_cost(rows):
+def summarize_cost(rows, kind="ticket"):
     clouds = [row for row in rows if row.get("provider") == "cloud"]
     locals_ = [row for row in rows if row.get("provider") == "local"]
     cloud_estimates = [cost for row in clouds if (cost := generation_cost(row)) is not None]
     local_estimates = [cost for row in locals_ if (cost := generation_cost(row)) is not None]
-    usable = sum(row.get("usable_summary", False) for row in rows)
+    usable = sum(passed(row) for row in rows)
+    per_answer_key = (
+        "generation_estimate_usd_per_exact_match" if kind == "qa"
+        else "generation_estimate_usd_per_usable_summary"
+    )
     return {
         "cloud_generation_estimate": {
             "answered_requests": len(clouds),
@@ -332,7 +513,7 @@ def summarize_cost(rows):
         "requests_with_analysis_usage": sum(bool(row.get("analysis_usage")) for row in rows),
         "requests_with_generation_usage": sum(bool(row.get("generation_usage")) for row in rows),
         "fallback_requests": sum(bool(row.get("fallback_from")) for row in rows),
-        "generation_estimate_usd_per_usable_summary": (
+        per_answer_key: (
             (sum(cloud_estimates) + sum(local_estimates)) / usable
             if usable and len(cloud_estimates) + len(local_estimates) == len(rows)
             and not any(row.get("fallback_from") for row in rows)
@@ -390,14 +571,14 @@ def routing_quality(rows):
     for row in rows:
         trials.setdefault((row["case"], row["repeat"]), {})[row["mode"]] = row
 
-    eligible = matched = passed = 0
+    eligible = matched = answered = 0
     for modes in trials.values():
         passing_models = {
             (row.get("provider_name"), row.get("configured_model"))
             for mode in MODES[:2]
             if (row := modes.get(mode))
             and row["outcome"] == "success"
-            and row.get("quality_fields") == len(FIELDS)
+            and passed(row)
             and not row.get("fallback_from")
             and row.get("provider_name")
             and row.get("configured_model")
@@ -408,13 +589,13 @@ def routing_quality(rows):
         auto = modes.get("auto") or {}
         match = (auto.get("provider_name"), auto.get("configured_model")) in passing_models
         matched += match and auto.get("outcome") == "success"
-        passed += auto.get("outcome") == "success" and auto.get("quality_fields") == len(FIELDS)
+        answered += auto.get("outcome") == "success" and passed(auto)
     return {
         "total_trials": len(trials),
         "trials_with_passing_candidate": eligible,
         "auto_selected_passing_candidate": matched,
         "auto_selected_passing_candidate_rate": matched / eligible if eligible else None,
-        "auto_answers_passing_rubric_on_eligible_trials": passed,
+        "auto_answers_passing_rubric_on_eligible_trials": answered,
     }
 
 
@@ -436,7 +617,6 @@ def profile_measurements(rows):
             continue
         attempts = row.get("generation_attempts")
         if attempts is None and row["outcome"] == "success" and not row.get("fallback_from"):
-            # Successful rows from older reports identify their model on the result.
             provider = row.get("provider_name")
             model = row.get("configured_model")
         elif attempts and len(attempts) == 1 and attempts[0]["provider"] == row["mode"]:
@@ -485,6 +665,43 @@ def measured_profiles(measurements):
         if row["generation_cost_usd"] is not None and row["first_text_count"] == row["attempts"]
     ]
 
+def qa_identity(args, fixture):
+    try:
+        with http(args.url, "/v1/veilgate/config") as response:
+            config = json.load(response)
+        config_error = None
+    except (URLError, TimeoutError, OSError, ValueError) as error:
+        config, config_error = None, type(error).__name__
+    status = subprocess.check_output(["git", "status", "--porcelain"], cwd=FIXTURE.parent, text=True)
+    return {
+        "dataset_provenance": fixture["provenance"],
+        "gateway_build": args.gateway_build,
+        "gateway_config": config,
+        "gateway_config_error": config_error,
+        "runner_worktree_clean": not status.strip(),
+        "answers_saved": args.save_answers,
+        "routing_profile_export": "excluded: QA context changes the task, so labels and thresholds do not transfer",
+        "routing_recommendation": None,
+    }
+
+
+def critical_review_items(rows, cases):
+    cases_by_id = {case["id"]: case for case in cases}
+    items = []
+    for row in rows:
+        review_id = secrets.token_hex(16)
+        row["critical_review_id"] = review_id
+        case = cases_by_id[row["case"]]
+        items.append({
+            "id": review_id,
+            "messages": case_messages(case, ""),
+            "expected": case["expected"],
+            "answer": row.pop("answer", None),
+            "critical_findings": None,
+        })
+    return sorted(items, key=lambda item: item["id"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:7126")
@@ -492,9 +709,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--deployment", required=True, help="Gateway commit, release profile, machine and model/policy configuration")
+    parser.add_argument("--gateway-build", help="Release binary or image digest; required for QA fixtures")
     parser.add_argument("--local-generation-usd-per-hour", type=float)
     parser.add_argument("--save-answers", action="store_true", help="Include raw output in the report for synthetic development cases")
     parser.add_argument("--issue-review-output", type=Path, help="Write blinded issue candidates for synthetic fixtures")
+    parser.add_argument("--critical-review-output", type=Path, help="Write blinded answers for synthetic held-out tickets")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats < 1:
@@ -508,37 +727,55 @@ def main():
         fixture = json.loads(fixture_bytes)
         dataset = fixture["name"]
         cases = fixture["cases"]
+        kind = fixture.get("kind", "ticket")
+        if kind not in KINDS:
+            raise ValueError("fixture kind must be ticket or qa")
+        if kind == "qa" and not {"prompt", "split", "provenance"} <= set(fixture):
+            raise ValueError("QA fixtures must declare prompt, split and provenance")
         prompt = fixture.get("prompt", PROMPT)
         split = fixture.get("split", "development")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("fixture prompt must be nonempty text")
         if split not in {"development", "heldout"}:
             raise ValueError("fixture split must be development or heldout")
-        validate_cases(cases)
+        validate_cases(cases, kind)
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.error(f"invalid fixture: {error}")
-    if args.save_answers and split != "development":
+    if kind == "qa" and args.issue_review_output:
+        parser.error("--issue-review-output applies to ticket fixtures")
+    if kind == "qa" and not args.gateway_build:
+        parser.error("--gateway-build is required for QA fixtures")
+    if args.critical_review_output and (kind != "ticket" or split != "heldout"):
+        parser.error("--critical-review-output is for synthetic held-out ticket fixtures")
+    if args.save_answers and (kind != "ticket" or split != "development"):
         parser.error("--save-answers is for synthetic development fixtures")
     paths = [args.fixture.resolve(), args.output.resolve()]
     if args.issue_review_output:
         paths.append(args.issue_review_output.resolve())
+    if args.critical_review_output:
+        paths.append(args.critical_review_output.resolve())
     if len(set(paths)) != len(paths):
-        parser.error("fixture, report, and issue review paths must differ")
+        parser.error("fixture, report, and review paths must differ")
+    if args.critical_review_output and args.critical_review_output.exists():
+        parser.error("critical review output already exists")
     for repeat in range(args.warmup):
         for case in cases:
             for mode in MODES:
-                request_case(args.url, mode, case, repeat, prompt)
+                request_case(args.url, mode, case, repeat, prompt, kind=kind)
     rows = []
     for repeat in range(args.repeats):
-        # Rotate the mode order to reduce systematic warm-cache and load bias.
         for index, case in enumerate(cases):
             offset = (index + repeat) % len(MODES)
             for mode in MODES[offset:] + MODES[:offset]:
                 rows.append(request_case(
-                    args.url, mode, case, repeat, prompt, save_answers=args.save_answers,
+                    args.url, mode, case, repeat, prompt, kind=kind,
+                    save_answers=args.save_answers or bool(args.critical_review_output),
                     review_issues=args.issue_review_output is not None,
                 ))
     candidates = make_packet(rows, cases) if args.issue_review_output else None
+    critical_items = (
+        critical_review_items(rows, cases) if args.critical_review_output else None
+    )
     cost_error = None
     try:
         add_costs(args.url, rows)
@@ -563,9 +800,10 @@ def main():
         attempts = row["generation_attempts"]
         if attempts and attempts[-1]["outcome"] == "completed":
             attempts[-1]["estimated_cost_usd"] = generation_cost(row)
-    measurements = profile_measurements(rows)
+    measurements = profile_measurements(rows) if kind == "ticket" else []
     report = {
         "dataset": dataset,
+        "fixture_kind": kind,
         "dataset_split": split,
         "dataset_sha256": hashlib.sha256(fixture_bytes).hexdigest(),
         "runner_commit": subprocess.check_output(
@@ -580,15 +818,21 @@ def main():
         "cost_source": "Gateway generation token estimates, not provider invoices",
         "cost_error": cost_error,
         "local_generation_usd_per_hour": args.local_generation_usd_per_hour,
-        "summary": summarize(rows),
-        "offline_replay": replay_baselines(rows),
+        "summary": summarize(rows, kind),
+        "offline_replay": replay_baselines(rows) if kind == "ticket" else None,
         "routing_quality": routing_quality(rows),
         "evidence_profile_measurements": measurements,
         "evidence_profile_candidates": measured_profiles(measurements) if split == "development" else [],
         "requests": rows,
     }
+    if kind == "qa":
+        report.update(qa_identity(args, fixture))
     report_bytes = encode(report)
     args.output.write_bytes(report_bytes)
+    if args.critical_review_output:
+        fd = os.open(args.critical_review_output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as review_file:
+            review_file.write(encode({"report_sha256": digest(report_bytes), "items": critical_items}))
     if args.issue_review_output:
         args.issue_review_output.write_bytes(encode({"report_sha256": digest(report_bytes), "candidates": candidates}))
     return 0 if report["summary"]["paired_case_ids"] else 1

@@ -107,6 +107,141 @@ impl Detector {
     }
 }
 
+fn is_plausible_person_name(value: &str) -> bool {
+    !CHINESE_NAME_REJECT.iter().any(|w| value.contains(w))
+        && value
+            .chars()
+            .last()
+            .is_some_and(|c| !CHINESE_NAME_REJECT_LAST.contains(c))
+}
+
+pub(crate) fn is_contextual_person_name(value: &str) -> bool {
+    is_plausible_person_name(value)
+        && !CHINESE_NAME_COMMON.iter().any(|w| value.starts_with(w))
+        && !["電話", "手機", "信箱", "號碼", "分機"]
+            .iter()
+            .any(|w| value.contains(w))
+}
+
+fn is_task_person_name(value: &str) -> bool {
+    is_contextual_person_name(value) && (2..=4).contains(&value.chars().count())
+}
+
+fn is_assigned_person_name(value: &str) -> bool {
+    is_contextual_person_name(value)
+        && !CHINESE_LOCALITY_SHORT.contains(&value)
+        && !(value.starts_with(['週', '周'])
+            && value
+                .chars()
+                .nth(1)
+                .is_some_and(|c| "一二三四五六日".contains(c)))
+}
+
+fn is_english_person_name(value: &str) -> bool {
+    !value
+        .split([' ', '-'])
+        .any(|word| ENGLISH_NAME_ORG_WORDS.contains(&word))
+}
+
+fn is_full_person_name(value: &str) -> bool {
+    value.chars().count() >= 3 && is_contextual_person_name(value)
+}
+
+static CONTACT_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    compile(&format!(
+        r"(?:^|[\n。！？!?；;，,、:：「『（(\[【\s]){CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME_LAZY})(?P<gap>(?>[（(，,、:：/|｜\s]*)(?:(?P<label>{CONTACT_LABEL})(?>\s*)[:：]?(?>\s*)[（(]?)?)(?=\+?[0-9０-９＋]|[A-Za-z0-9_.+-]+@)"
+    ))
+});
+
+fn has_contact_field_before(text: &str, start: usize) -> bool {
+    let head = text[..start].trim_end();
+    let Some(head) = head.strip_suffix([':', '：']) else {
+        return false;
+    };
+    let head = head.trim_end();
+    CONTACT_FIELD_LEFT.iter().any(|f| {
+        head.get(head.len().saturating_sub(f.len())..)
+            .is_some_and(|tail| tail.len() == f.len() && tail.eq_ignore_ascii_case(f))
+    })
+}
+
+fn contact_adjacent_names(text: &str, found: &[PersonalDataMatch]) -> Vec<PersonalDataMatch> {
+    let mut out = Vec::new();
+    for caps in CONTACT_NAME.captures_iter(text).flatten() {
+        let (Some(name), Some(gap)) = (caps.name("value"), caps.name("gap")) else {
+            continue;
+        };
+        let Some(target) = found.iter().find(|m| {
+            m.start == gap.end()
+                && matches!(
+                    m.kind.as_str(),
+                    "email" | "taiwan_mobile" | "taiwan_landline"
+                )
+        }) else {
+            continue;
+        };
+        let parenthesized_email = target.kind == "email"
+            && matches!(gap.as_str(), "(" | "（")
+            && text[target.end..].starts_with([')', '）']);
+        let evidenced = caps.name("label").is_some()
+            || parenthesized_email
+            || has_contact_field_before(text, name.start());
+        if evidenced && is_contextual_person_name(name.as_str()) {
+            out.push(PersonalDataMatch::new(
+                "person_name",
+                "PERSON_NAME",
+                name.start(),
+                name.end(),
+                name.as_str(),
+            ));
+        }
+    }
+    out
+}
+
+fn repeated_name_matches<'a>(
+    text: &str,
+    seeds: impl Iterator<Item = &'a PersonalDataMatch>,
+) -> Vec<PersonalDataMatch> {
+    let names = longest_first(
+        seeds
+            .filter(|m| m.kind == "person_name" && is_plausible_person_name(&m.value))
+            .map(|m| m.value.clone())
+            .collect(),
+    );
+    let is_han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for name in names {
+        let long = name.chars().count() >= 3;
+        for (start, _) in text.match_indices(name.as_str()) {
+            let end = start + name.len();
+            let before = text[..start].chars().next_back();
+            let after = text[end..].chars().next();
+            if before.is_some_and(is_word) || after.is_some_and(is_word) {
+                continue;
+            }
+            let left_ok = !before.is_some_and(is_han)
+                || (long && before.is_some_and(|c| REPEAT_NAME_LEFT.contains(c)));
+            let right_ok = !after.is_some_and(is_han)
+                || ["先生", "小姐", "女士", "太太"]
+                    .iter()
+                    .any(|t| text[end..].starts_with(t))
+                || (long && after.is_some_and(|c| REPEAT_NAME_RIGHT.contains(c)));
+            if left_ok && right_ok {
+                out.push(PersonalDataMatch::new(
+                    "person_name",
+                    "PERSON_NAME",
+                    start,
+                    end,
+                    &name,
+                ));
+            }
+        }
+    }
+    out
+}
+
 pub static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
     vec![
         Detector::new("private_key", "PRIVATE_KEY", PRIVATE_KEY_PATTERN, None),
@@ -164,15 +299,167 @@ pub static DETECTORS: LazyLock<Vec<Detector>> = LazyLock::new(|| {
             "person_name",
             "PERSON_NAME",
             &format!(
-                r"{CHINESE_NAME_CUE}\s*[:：]?\s*(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})"
+                r"{CHINESE_NAME_CUE}(?>\s*)(?:[:：](?>\s*))?{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})"
             ),
             None,
         ),
         Detector::new(
             "person_name",
             "PERSON_NAME",
+            &format!(
+                r"{CHINESE_NAME_ROLE}\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME_LAZY})(?={CHINESE_NAME_VERB})"
+            ),
+            Some(is_plausible_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{ENGLISH_NAME_LABEL}(?>\s*)(?:[:：](?>\s*))?{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_plausible_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
             &format!(r"(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})(?={CHINESE_NAME_TITLE})"),
             None,
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_NAME_FIELD}{CHINESE_NAME_SEP}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_plausible_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"(?:親愛的|敬愛的|尊敬的)\s*(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_plausible_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"(?<![\x{{4e00}}-\x{{9fff}}])(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})(?=(?>\s*)(?:[，,、](?>\s*))?{CHINESE_NAME_GREETING})"
+            ),
+            Some(is_plausible_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_ROLE_STRUCT}{CHINESE_NAME_SEP}{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_ROLE_WEAK}\s*[:：]\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"(?:{CHINESE_ROLE_STRUCT}|{CHINESE_ROLE_WEAK})\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME_LAZY})(?={CHINESE_NAME_ACTION})"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"(?:(?:{ENGLISH_NAME_SALUTATION})(?>\s*)(?:[,，:：](?>\s*))?|(?:{ENGLISH_NAME_ROLE})\s*(?:[:：]|\bis\b)\s*){CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_RECIPIENT_VERB}\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})(?=(?>\s*)(?:[，,、](?>\s*))?(?:{CHINESE_RECIPIENT_FOLLOW}|的?{CHINESE_RELATION}|{CHINESE_CONTACT_GAP}{CHINESE_CONTACT_MARK}))"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"(?:(?<!{CHINESE_HAN})|{CHINESE_RECIPIENT_VERB})(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})的{CHINESE_RELATION}"
+            ),
+            Some(is_full_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_RELATION}\s*(?:是|叫|名叫|為|名為)\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME}){CHINESE_NAME_END}"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_SENTENCE_START}{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})(?={CHINESE_PERSONAL_ACTION})"
+            ),
+            Some(is_full_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_ASSIGN_PREFIX}\s*{CHINESE_ASSIGN_TIME}{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME_LAZY})(?={CHINESE_ASSIGN_VERB})"
+            ),
+            Some(is_assigned_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_TASK_PREFIX}\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME_LAZY})(?={CHINESE_TASK_TIME}{CHINESE_TASK_VERB})"
+            ),
+            Some(is_task_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_NAME_GREETING}\s*[，,、:：]\s*{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME})(?=\s*[，,、:：。！!])"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{CHINESE_STAFF_FIELD}(?>\s*)(?:[:：是為](?>\s*))?{CHINESE_NOT_ORG}(?P<value>{CHINESE_SURNAME}{CHINESE_GIVEN_NAME_LAZY})(?=(?>\s*)(?:[，,、](?>\s*))?(?:{CHINESE_NAME_ACTION}|{CHINESE_POSSESSIVE_PRIVATE}))"
+            ),
+            Some(is_contextual_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"{ENGLISH_CONTACT_LABEL}\s*(?:[:：-]|\bis\b)\s*(?P<value>{ENGLISH_FULL_NAME})(?![A-Za-z])"
+            ),
+            Some(is_english_person_name),
+        ),
+        Detector::new(
+            "person_name",
+            "PERSON_NAME",
+            &format!(
+                r"(?<![A-Za-z])(?P<value>{ENGLISH_FULL_NAME})\s*[(（,，:：-]\s*{ENGLISH_CONTACT_AFTER}(?=(?:{EMAIL_PATTERN}|{TAIWAN_MOBILE_PATTERN}|{TAIWAN_LANDLINE_PATTERN}))"
+            ),
+            Some(is_english_person_name),
         ),
     ]
 });
@@ -308,25 +595,31 @@ impl FindOptions {
 
 pub fn find_personal_data(text: &str, options: &FindOptions) -> Vec<PersonalDataMatch> {
     let mut found: Vec<PersonalDataMatch> = Vec::new();
-    let mut add = |candidate: PersonalDataMatch| {
-        if !found
+    fn add(found: &mut Vec<PersonalDataMatch>, candidate: PersonalDataMatch) -> bool {
+        let free = !found
             .iter()
-            .any(|o| candidate.start < o.end && o.start < candidate.end)
-        {
+            .any(|o| candidate.start < o.end && o.start < candidate.end);
+        if free {
             found.push(candidate);
         }
-    };
+        free
+    }
     for detector in DETECTORS.iter() {
         for (start, end, value) in detector.matches(text) {
-            add(PersonalDataMatch {
-                kind: detector.kind.into(),
-                label: detector.label.into(),
-                start,
-                end,
-                value,
-            });
+            add(
+                &mut found,
+                PersonalDataMatch {
+                    kind: detector.kind.into(),
+                    label: detector.label.into(),
+                    start,
+                    end,
+                    value,
+                },
+            );
         }
     }
+    let builtin_count = found.len();
+    let contact_names = contact_adjacent_names(text, &found);
     let (installed_custom, extras) = {
         let reg = registry();
         (
@@ -344,8 +637,19 @@ pub fn find_personal_data(text: &str, options: &FindOptions) -> Vec<PersonalData
     };
     for finder in custom.into_iter().chain(extras) {
         for candidate in finder(text) {
-            add(candidate);
+            add(&mut found, candidate);
         }
+    }
+    let kept_contact_names: Vec<PersonalDataMatch> = contact_names
+        .into_iter()
+        .filter(|candidate| add(&mut found, candidate.clone()))
+        .collect();
+    let repeats = repeated_name_matches(
+        text,
+        found[..builtin_count].iter().chain(&kept_contact_names),
+    );
+    for candidate in repeats {
+        add(&mut found, candidate);
     }
     found.sort_by_key(|m| m.start);
     found
@@ -360,7 +664,7 @@ pub fn detect_personal_data(text: &str) -> Vec<String> {
     )
 }
 
-fn in_display_order(types: HashSet<String>) -> Vec<String> {
+pub(crate) fn in_display_order(types: HashSet<String>) -> Vec<String> {
     let mut ordered: Vec<String> = TYPE_ORDER
         .iter()
         .filter(|t| types.contains(**t))

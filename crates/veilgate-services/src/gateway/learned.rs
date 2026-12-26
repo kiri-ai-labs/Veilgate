@@ -18,12 +18,8 @@ use super::{
     ChatRequest, Context, GatewayService, Intent, RequestClassification, classify, locked,
 };
 
-/// A rating is clear. That an answer was asked for again or broke off says
-/// less, and that nobody minded it least.
+/// An explicit rating carries more weight than a retry or an interrupted answer.
 const REDONE: f64 = 0.5;
-const KEPT: f64 = 0.25;
-/// So long nobody had the time to mind an answer.
-const TOO_NEW_DAYS: f64 = 5.0 / 1440.0;
 /// After this many days an answer counts half, so that a model that did badly
 /// gets another chance.
 const HALF_LIFE_DAYS: f64 = 30.0;
@@ -132,7 +128,7 @@ impl Tally {
                 self.truncated += 1;
                 voice.bad += weight * REDONE;
             }
-            None if r.shown && r.age_days > TOO_NEW_DAYS => voice.good += weight * KEPT,
+            // Displaying an answer provides no evidence of its quality.
             None => {}
         }
     }
@@ -154,10 +150,21 @@ impl Tally {
     }
 
     fn first_text_p95(&self) -> f64 {
-        let mut times = self.first_text.clone();
-        times.sort_by(f64::total_cmp);
-        let at = (times.len() as f64 * 0.95).ceil() as usize;
-        times.get(at.saturating_sub(1)).copied().unwrap_or(0.0)
+        let at = (self.first_text.len() as f64 * 0.95).ceil() as usize;
+        self.first_text
+            .get(at.saturating_sub(1))
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn median_first_text(&self) -> f64 {
+        let len = self.first_text.len();
+        if len == 0 {
+            return 0.0;
+        }
+        let lower = self.first_text[(len - 1) / 2];
+        let upper = self.first_text[len / 2];
+        lower.midpoint(upper)
     }
 }
 
@@ -175,14 +182,14 @@ struct Measured {
     standing: Standing,
     quality: f64,
     cost: f64,
-    first_text: f64,
+    rank_first_text: f64,
 }
 
 const UNTESTED: Measured = Measured {
     standing: Standing::Untested,
     quality: 0.0,
     cost: 0.0,
-    first_text: 0.0,
+    rank_first_text: 0.0,
 };
 
 type Key = (String, String, String);
@@ -202,6 +209,9 @@ impl TrackRecord {
                 for r in &received {
                     let key = (r.provider.clone(), r.model.clone(), r.task.clone());
                     record.0.entry(key).or_default().add(r);
+                }
+                for tally in record.0.values_mut() {
+                    tally.first_text.sort_by(f64::total_cmp);
                 }
             }
             Err(e) => tracing::error!("Could not read how answers were received: {e}"),
@@ -237,12 +247,11 @@ impl TrackRecord {
             // An answer from today counts a hair less than one.
             && voice.samples().round() >= enough
         {
-            let first_text = tally.first_text_p95();
             let measured = Measured {
-                standing: standing(voice.quality(), first_text),
+                standing: standing(voice.quality(), tally.first_text_p95()),
                 quality: voice.careful_quality(),
                 cost: tally.cost / tally.weight,
-                first_text,
+                rank_first_text: tally.median_first_text(),
             };
             let seen = (tally.context * 2).max(LEAST_CONTEXT);
             return match measured.standing {
@@ -265,7 +274,8 @@ impl TrackRecord {
                 standing: standing(p.quality, p.first_text_p95_ms),
                 quality: p.quality,
                 cost: p.generation_cost_usd,
-                first_text: p.first_text_p95_ms,
+                // Hand-authored profiles only provide the tail measurement.
+                rank_first_text: p.first_text_p95_ms,
             })
     }
 }
@@ -307,7 +317,7 @@ fn rank(models: &mut [Candidate]) {
             yes(!good(m)),
             yes(behind),
             cost,
-            m.first_text,
+            m.rank_first_text,
         ]
     };
     models.sort_by(|a, b| {

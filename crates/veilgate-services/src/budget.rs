@@ -11,24 +11,51 @@ pub async fn key_restriction(
             "key.local_only".into(),
         ));
     }
-    let (Some(budget), Some(store)) = (principal.monthly_budget_usd, store) else {
-        return None;
+    let budget = principal.monthly_budget_usd?;
+    let unavailable = || {
+        (
+            "Cloud budget could not be verified; using local models only.".into(),
+            "budget.unavailable".into(),
+        )
     };
-    if let Some(key_id) = &principal.api_key_id
-        && store.month_spend(key_id).await.unwrap_or(0.0) >= budget
+    let Some(store) = store else {
+        return Some(unavailable());
+    };
+    if !budget.is_finite()
+        || budget < 0.0
+        || (principal.api_key_id.is_none() && principal.user_id.is_none())
     {
-        return Some((
-            "Monthly cloud budget for this API key is used up.".into(),
-            "key.budget".into(),
-        ));
+        return Some(unavailable());
     }
-    if let Some(user_id) = &principal.user_id
-        && store.user_month_spend(user_id).await.unwrap_or(0.0) >= budget
-    {
-        return Some((
-            "Your monthly cloud budget is used up.".into(),
-            "user.budget".into(),
-        ));
+    if let Some(key_id) = &principal.api_key_id {
+        match store.month_spend(key_id).await {
+            Ok(spend) if spend >= budget => {
+                return Some((
+                    "Monthly cloud budget for this API key is used up.".into(),
+                    "key.budget".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!("Could not verify API key budget: {error}");
+                return Some(unavailable());
+            }
+        }
+    }
+    if let Some(user_id) = &principal.user_id {
+        match store.user_month_spend(user_id).await {
+            Ok(spend) if spend >= budget => {
+                return Some((
+                    "Your monthly cloud budget is used up.".into(),
+                    "user.budget".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!("Could not verify user budget: {error}");
+                return Some(unavailable());
+            }
+        }
     }
     None
 }

@@ -295,6 +295,10 @@ fn local_only_keys_and_budgets_keep_requests_local() {
             monthly_budget_usd: Some(1.0),
             ..Principal::default()
         };
+        assert_eq!(
+            key_restriction(None, &by_key).await.unwrap().1,
+            "budget.unavailable"
+        );
         assert!(key_restriction(Some(&store), &by_key).await.is_none());
         let mut record = UsageRecord::new("r1");
         record.api_key_id = Some(view.id.clone());

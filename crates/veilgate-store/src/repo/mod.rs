@@ -1,4 +1,6 @@
 pub mod api_keys;
+pub mod auto_route_choices;
+pub mod cloud_charges;
 pub mod conversations;
 pub mod model_config;
 pub mod settings;

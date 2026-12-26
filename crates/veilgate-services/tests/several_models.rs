@@ -226,7 +226,7 @@ fn each_step_is_reported_while_it_happens() {
 }
 
 #[test]
-fn a_model_that_cannot_read_the_file_is_passed_over() {
+fn an_image_requires_a_capable_local_model() {
     run(async {
         let image = || {
             let mut request = ask(Selection::Cloud, None);
@@ -237,14 +237,25 @@ fn a_model_that_cannot_read_the_file_is_passed_over() {
             request
         };
         let enforce = |s: &mut Settings| s.enforce_model_capabilities = true;
-        let models = Models::with(enforce, json!({"flash": [], "pro": ["image"]})).await;
+        let models = Models::with(
+            enforce,
+            json!({"small": [], "large": ["image"], "pro": ["image"]}),
+        )
+        .await;
         let answer = models.service.chat(image(), None, None).await.unwrap();
-        assert_eq!(answer.content, "pro");
+        assert_eq!(answer.content, "large");
+        assert_eq!(answer.provider, Locality::Local);
         assert!(answer.routing.failed_models.is_empty());
-        assert!(answer.routing.reason.contains("used 'pro'"));
+        assert_eq!(
+            answer.routing.rule.as_deref(),
+            Some("privacy.uninspected_payload")
+        );
+        assert!(models.providers["flash"].calls().is_empty());
+        assert!(models.providers["pro"].calls().is_empty());
 
         let mut pinned = image();
-        pinned.model = Some("flash".into());
+        pinned.provider_selection = Selection::Local;
+        pinned.model = Some("small".into());
         let error = models.service.chat(pinned, None, None).await.unwrap_err();
         assert!(matches!(error, GatewayError::UnsupportedModelCapability(_)));
     });

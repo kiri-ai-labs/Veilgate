@@ -12,12 +12,19 @@ impl GatewayService {
             return;
         };
         let saved = async {
-            store.record(record).await?;
+            let mut record = record.clone();
+            if let Some((cost, estimated)) = store.cloud_charges_for(&record.id).await? {
+                record.cost_usd = cost;
+                if estimated {
+                    record.price_source = Some("estimated".into());
+                }
+            }
+            store.record(&record).await?;
             store
                 .append_audit(
                     &format!("request.{}", record.status),
                     Some(&record.id),
-                    &Value::Object(helpers::audit_detail(record)),
+                    &Value::Object(helpers::audit_detail(&record)),
                 )
                 .await
         };

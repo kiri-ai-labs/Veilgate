@@ -140,13 +140,11 @@ fn days_of(stats: &UsageStats) -> Vec<Day> {
         .map(|back| {
             let (date, label) = day_back(back);
             let day = stats.daily.iter().find(|d| d.day == date);
-            let requests = day.map_or(0, |d| d.requests);
-            let cloud = day.map_or(0, |d| d.cloud).min(requests);
             Day {
                 label: if back == 0 { "Today" } else { label },
                 date,
-                local: requests - cloud,
-                cloud,
+                local: day.map_or(0, |d| d.completed_local),
+                cloud: day.map_or(0, |d| d.completed_cloud),
             }
         })
         .collect()
@@ -206,7 +204,7 @@ fn Figures(
 
 fn headline(local: u64, cloud: u64) -> String {
     match (local, cloud) {
-        (0, 0) => "No requests in the last 7 days".into(),
+        (0, 0) => "No completed requests in the last 7 days".into(),
         (1, 0) => "The only request in the last 7 days ran on your server".into(),
         (0, 1) => "The only request in the last 7 days went to the cloud".into(),
         (all, 0) => format!("All {all} requests in the last 7 days ran on your server"),
@@ -224,8 +222,7 @@ fn Summary(stats: UsageStats) -> Element {
     let speed = stats
         .tokens_per_second
         .map_or("Not measured".to_string(), |v| format!("{v:.1} tokens/s"));
-    // Counted from the same days as the chart. A request that was stopped may
-    // have reached the cloud already, so it counts too.
+    // Count completed requests from the same days as the chart.
     let days = days_of(&stats);
     let local: u64 = days.iter().map(|d| d.local).sum();
     let cloud: u64 = days.iter().map(|d| d.cloud).sum();
@@ -327,8 +324,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_headline_counts_every_request() {
-        assert_eq!(headline(0, 0), "No requests in the last 7 days");
+    fn the_headline_counts_completed_requests() {
+        assert_eq!(headline(0, 0), "No completed requests in the last 7 days");
         assert_eq!(
             headline(63, 5),
             "63 of 68 requests in the last 7 days ran on your server"

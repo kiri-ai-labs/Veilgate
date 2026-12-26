@@ -135,7 +135,7 @@ fn proxy(
             .and_then(|m| m["content"].as_str())
             .unwrap_or("");
         if last.ends_with("/no_think") && !accepts.contains("no_think") {
-            return error(400, "bad request");
+            return error(400, "unsupported /no_think directive");
         }
         ResponseTemplate::new(200).set_body_json(completion("answered"))
     }
@@ -232,6 +232,26 @@ async fn when_no_way_works_the_request_goes_without_and_is_not_tried_again() {
     let calls = bodies(&server).await.len();
     assert_eq!(ask_with_thinking(&provider).await.unwrap(), "answered");
     assert_eq!(bodies(&server).await.len(), calls + 1);
+}
+
+#[tokio::test]
+async fn an_unrelated_bad_request_keeps_the_thinking_configuration() {
+    let server = MockServer::start().await;
+    chat_mock(&server, |_| error(400, "model not found")).await;
+    let provider = provider(&server, Locality::Local, 0);
+
+    for _ in 0..2 {
+        let failure = ask_with_thinking(&provider).await.unwrap_err();
+        assert_eq!(failure.status_code(), Some(400));
+    }
+
+    let calls = bodies(&server).await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0]["chat_template_kwargs"],
+        calls[1]["chat_template_kwargs"]
+    );
+    assert!(calls[1].get("chat_template_kwargs").is_some());
 }
 
 #[tokio::test]
@@ -408,6 +428,39 @@ async fn a_model_with_another_behind_it_is_asked_once_and_not_for_long() {
     let failure = provider.stream(request).await.err().unwrap();
     assert!(matches!(failure, ProviderError::Timeout(_)), "{failure:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn headers_and_role_only_events_do_not_end_the_first_output_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connection = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        socket
+            .write_all(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n")
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    });
+    let config = ClientConfig::new("key", Some(format!("http://{address}/v1")));
+    let provider = OpenAiCompatibleProvider::new(&config, "p", Locality::Local).unwrap();
+    let mut request = ask("m");
+    request.hurry = Some(Duration::from_millis(250));
+
+    let failure = provider.stream(request).await.err().unwrap();
+    connection.abort();
+    assert!(matches!(failure, ProviderError::Timeout(_)), "{failure:?}");
 }
 
 fn sse(events: &[Value], done: bool) -> ResponseTemplate {

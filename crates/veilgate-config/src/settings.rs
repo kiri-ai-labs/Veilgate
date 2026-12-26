@@ -59,6 +59,7 @@ pub struct Settings {
     pub cloud_model: String,
     pub cloud_model_alias: String,
     pub routing_config: String,
+    pub auto_escalation_local_model: String,
     pub enforce_model_capabilities: bool,
     pub ask_for_missing_context: bool,
     pub pii_ner: PiiNer,
@@ -67,6 +68,7 @@ pub struct Settings {
     pub pii_ner_score_threshold: f64,
     pub analysis_mode: AnalysisMode,
     pub analysis_max_tokens: u64,
+    pub analysis_name_recheck: bool,
     pub analysis_cache_size: u64,
     pub analysis_cache_ttl_seconds: f64,
     pub injection_action: InjectionAction,
@@ -80,6 +82,8 @@ pub struct Settings {
     pub conversation_storage_mb: f64,
     pub static_dir: String,
     pub rate_limit_requests: u64,
+    pub default_account_monthly_budget_usd: Option<f64>,
+    pub site_monthly_budget_usd: Option<f64>,
     pub rate_limit_window_seconds: u64,
     pub request_timeout: f64,
     pub max_retries: u64,
@@ -111,6 +115,7 @@ impl Default for Settings {
             cloud_model: String::new(),
             cloud_model_alias: String::new(),
             routing_config: String::new(),
+            auto_escalation_local_model: String::new(),
             enforce_model_capabilities: false,
             ask_for_missing_context: false,
             pii_ner: PiiNer::None,
@@ -119,6 +124,7 @@ impl Default for Settings {
             pii_ner_score_threshold: 0.5,
             analysis_mode: AnalysisMode::Hybrid,
             analysis_max_tokens: 1024,
+            analysis_name_recheck: true,
             analysis_cache_size: 256,
             analysis_cache_ttl_seconds: 600.0,
             injection_action: InjectionAction::Flag,
@@ -132,6 +138,8 @@ impl Default for Settings {
             conversation_storage_mb: 200.0,
             static_dir: String::new(),
             rate_limit_requests: 60,
+            default_account_monthly_budget_usd: None,
+            site_monthly_budget_usd: None,
             rate_limit_window_seconds: 60,
             request_timeout: 300.0,
             max_retries: 2,
@@ -171,6 +179,16 @@ impl Settings {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        ensure(
+            self.default_account_monthly_budget_usd
+                .is_none_or(|budget| budget.is_finite() && budget >= 0.0),
+            "DEFAULT_ACCOUNT_MONTHLY_BUDGET_USD: input should be finite and nonnegative",
+        )?;
+        ensure(
+            self.site_monthly_budget_usd
+                .is_none_or(|budget| budget.is_finite() && budget >= 0.0),
+            "SITE_MONTHLY_BUDGET_USD: input should be finite and nonnegative",
+        )?;
         ensure(
             (0.0..=1.0).contains(&self.pii_ner_score_threshold),
             "PII_NER_SCORE_THRESHOLD: input should be between 0 and 1",

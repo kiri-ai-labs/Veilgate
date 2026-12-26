@@ -169,6 +169,22 @@ impl RuleEngine {
         if route.locality() == Locality::Local && !auto_can_use_cloud {
             return Ok(route);
         }
+        let Some(reason) = self.never_cloud_reason(analysis) else {
+            return Ok(route);
+        };
+        let local = if route.locality() == Locality::Cloud {
+            self.first(Locality::Local)?
+        } else {
+            route
+        };
+        Ok(Route {
+            reason,
+            rule: Some("privacy.never_cloud".into()),
+            ..local
+        })
+    }
+
+    pub fn never_cloud_reason(&self, analysis: &RequestAnalysis) -> Option<String> {
         let mut blocked: Vec<&str> = self
             .config
             .privacy
@@ -179,19 +195,8 @@ impl RuleEngine {
             .collect();
         blocked.sort_unstable();
         blocked.dedup();
-        if blocked.is_empty() {
-            return Ok(route);
-        }
-        let local = if route.locality() == Locality::Cloud {
-            self.first(Locality::Local)?
-        } else {
-            route
-        };
-        Ok(Route {
-            reason: format!("Contains {}; policy keeps it local.", blocked.join(", ")),
-            rule: Some("privacy.never_cloud".into()),
-            ..local
-        })
+        (!blocked.is_empty())
+            .then(|| format!("Contains {}; policy keeps it local.", blocked.join(", ")))
     }
 
     fn choose(&self, selection: Selection, model: Option<&str>) -> Result<Route, GatewayError> {

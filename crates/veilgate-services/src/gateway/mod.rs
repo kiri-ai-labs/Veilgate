@@ -1,5 +1,7 @@
 mod analyze;
+mod charge;
 mod classify;
+mod escalate;
 mod generate;
 mod helpers;
 mod learned;
@@ -213,7 +215,10 @@ impl GatewayService {
         principal: Option<Principal>,
     ) -> GatewayStream {
         let service = self.clone();
-        let principal = principal.unwrap_or_else(default_principal);
+        let mut principal = principal.unwrap_or_else(default_principal);
+        if principal.monthly_budget_usd.is_none() && principal.user_id.is_some() {
+            principal.monthly_budget_usd = self.settings.default_account_monthly_budget_usd;
+        }
         let options = options.unwrap_or_default();
         Box::pin(try_stream! {
             let mut record = UsageRecord::new(new_uuid());
@@ -288,6 +293,16 @@ impl GatewayService {
                     }
                 }
             }
+            let trusted = request.trusted_messages.min(request.messages.len());
+            if force_local.is_none()
+                && (helpers::has_unscanned_payload(&request.messages[trusted..])
+                    || request.toolset.as_ref().is_some_and(|tools| !tools.is_empty()))
+            {
+                force_local = Some((
+                    "The request includes data that cannot be fully inspected for cloud use.".into(),
+                    "privacy.uninspected_payload".into(),
+                ));
+            }
             if force_local.is_some() {
                 self.keep_here(&mut request);
             }
@@ -308,9 +323,32 @@ impl GatewayService {
                 };
                 Err(GatewayError::ClarificationRequired(question.into()))?;
             }
-            request.background.stays_here = self.stays_here(&request, &classification);
-            let (mut analysis, analysis_ms, analysis_source) =
+            let preflight_started = Instant::now();
+            let auto_choice = if force_local.is_none()
+                && with_record(&record, |r| r.injection_signals.is_empty())
+            {
+                self.auto_choice(&request, &options, &classification, &principal).await
+            } else {
+                None
+            };
+            let preflight_ms = if auto_choice.is_some() {
+                self.keep_here(&mut request);
+                preflight_started.elapsed().as_secs_f64() * 1000.0
+            } else {
+                0.0
+            };
+            request.background.stays_here = auto_choice.is_some() || self.stays_here(&request, &classification);
+            let (mut analysis, analysis_ms, analysis_source, unresolved) =
                 self.analyze_classified(&request, &classification).await?;
+            let analysis_ms = analysis_ms + preflight_ms;
+            if unresolved && force_local.is_none() {
+                // Keep the explanatory policy rule and prevent cloud selection by any router.
+                force_local = Some((
+                    "Personal data could not be redacted reliably; kept on the local model.".into(),
+                    "privacy.unredactable".into(),
+                ));
+                self.keep_here(&mut request);
+            }
             self.add_custom_types(&request, &mut analysis);
             classification.apply_model_intent(analysis.semantic_intent.as_deref());
             yield GatewayEvent::new("analysis_completed", json!({
@@ -329,17 +367,43 @@ impl GatewayService {
                 r.context_chars = classification.context_chars as i64;
             });
 
+            let routing_request = auto_choice.as_ref().filter(|_| force_local.is_none()).map(|choice| {
+                let mut selected = request.clone();
+                selected.model = Some(choice.route.model.public_id().to_string());
+                selected
+            });
             let mut prepared = self
                 .clone()
-                .prepare_masked(&request, &analysis, &principal, &classification)
-                .await?;
-            if let Some((reason, rule)) = &force_local
-                && prepared.route.rule.as_deref() != Some("privacy.never_cloud")
-            {
-                prepared.route.reason = reason.clone();
-                prepared.route.rule = Some(rule.clone());
+                .prepare_masked(routing_request.as_ref().unwrap_or(&request), &analysis, &principal, &classification)
+                .await
+                .map_err(|error| {
+                    if matches!(error, GatewayError::ProviderUnavailable(_))
+                        && force_local.as_ref().is_some_and(|(_, rule)| rule == "privacy.unredactable")
+                    {
+                        GatewayError::PrivacyRedaction(
+                            "Detected personal data could not be safely redacted".into(),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+            if let Some((reason, rule)) = &force_local {
+                if let Some(policy_reason) = self.engine.never_cloud_reason(&analysis) {
+                    prepared.route.reason = policy_reason;
+                    prepared.route.rule = Some("privacy.never_cloud".into());
+                } else {
+                    prepared.route.reason = reason.clone();
+                    prepared.route.rule = Some(rule.clone());
+                }
             }
-            let cloud_blocked = force_local.is_some()
+            if let Some(choice) = &auto_choice
+                && force_local.is_none()
+                && prepared.route.same_model(&choice.route)
+            {
+                prepared.route.rule = Some(choice.rule.into());
+                prepared.route.reason = choice.reason.into();
+            }
+            let cloud_blocked = auto_choice.is_some() || force_local.is_some()
                 || !self.cloud_allowed(&analysis);
             let candidates = classify::assess_candidates(
                 &self.engine, &request, &classification, cloud_blocked,
@@ -373,6 +437,7 @@ impl GatewayService {
                 )))?;
             }
 
+            let request_id = with_record(&record, |r| r.id.clone());
             let generation_started = Instant::now();
             let mut first_text_ms = None;
             let mut failed: Vec<Route> = Vec::new();
@@ -395,7 +460,15 @@ impl GatewayService {
                     }));
                     let mut outcome = Err(GatewayError::Unexpected("Model provider returned no result".into()));
                     {
-                        let mut generating = Box::pin(self.generate(prepared.clone(), request.clone(), stream, options.clone(), guard.clone(), hurry));
+                        let params = generate::GenerationParameters {
+                            options: &options,
+                            hurry,
+                            principal: &principal,
+                            request_id: &request_id,
+                        };
+                        let mut generating = Box::pin(self.generate(
+                            prepared.clone(), request.clone(), stream, guard.clone(), params,
+                        ));
                         while let Some(item) = generating.next().await {
                             match item {
                                 Ok(generate::Item::Done(done)) => outcome = Ok(done),
@@ -506,13 +579,26 @@ impl GatewayService {
                     total_ms: total_started.elapsed().as_secs_f64() * 1000.0,
                 }),
             };
-            let limited = ["max_tokens", "max_completion_tokens"].iter().any(|key| options.contains_key(*key));
+            let limited = ["max_tokens", "max_completion_tokens"].iter().any(|key| options.contains_key(*key))
+                || (prepared.locality() == Locality::Cloud
+                    && (principal.monthly_budget_usd.is_some() || self.settings.site_monthly_budget_usd.is_some()));
             let snapshot = with_record(&record, |r| {
                 self.fill_record(r, &response, &prepared);
                 r.truncated = !limited && response.finish_reason.as_deref() == Some("length");
                 r.clone()
             });
             self.save(&snapshot).await;
+            if let Some(choice) = auto_choice
+                && let (Some(store), Some(fingerprint)) = (&self.usage_store, choice.fingerprint)
+                && prepared.route.rule.as_deref() == Some(choice.rule)
+                && failed.is_empty()
+                && !response.content.trim().is_empty()
+                && response.finish_reason.as_deref() == Some("stop")
+                && response.routing.output_findings.is_empty()
+                && let Err(error) = store.record_auto_route(&fingerprint, &response.id).await
+            {
+                tracing::warn!("Could not record local escalation: {error}");
+            }
             yield GatewayEvent::result(response);
         }
     }
@@ -634,7 +720,28 @@ impl GatewayService {
     }
 
     async fn key_restriction(&self, principal: &Principal) -> Option<(String, String)> {
-        crate::budget::key_restriction(self.usage_store.as_ref(), principal).await
+        let restriction =
+            crate::budget::key_restriction(self.usage_store.as_ref(), principal).await;
+        if restriction.is_some() {
+            return restriction;
+        }
+        let limit = self.settings.site_monthly_budget_usd?;
+        if let Some(store) = &self.usage_store {
+            match store.site_month_spend().await {
+                Ok(spend) if spend < limit => return None,
+                Ok(_) => {
+                    return Some((
+                        "The site's monthly cloud budget is used up.".into(),
+                        "site.budget".into(),
+                    ));
+                }
+                Err(error) => tracing::error!("Could not verify site cloud budget: {error}"),
+            }
+        }
+        Some((
+            "Cloud budget could not be verified; using local models only.".into(),
+            "budget.unavailable".into(),
+        ))
     }
 
     fn check_input(&self, request: &ChatRequest) -> Result<(), GatewayError> {

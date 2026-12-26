@@ -96,7 +96,7 @@ async fn recent_requests(
         let known = |key: &str| {
             item.get(key)
                 .and_then(Value::as_str)
-                .is_some_and(|source| !matches!(source, "" | "unknown" | "none"))
+                .is_some_and(|source| !matches!(source, "" | "unknown" | "none" | "estimated"))
         };
         // Usage storage represents absent usage as zero. Exclude all-zero rows.
         let used_tokens = ["prompt_tokens", "completion_tokens"].iter().any(|key| {

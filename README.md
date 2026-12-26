@@ -67,6 +67,16 @@ full for whoever gave them; nobody decides alone for the others. Provider select
 and privacy settings apply to manual and automatic requests. See
 [the benchmark and profile format](benchmarks/README.md).
 
+To opt in to per-request local escalation, set
+`AUTO_ESCALATION_LOCAL_MODEL` to a distinct model ID or alias from a configured
+local provider. For eligible Auto text requests, the default local model runs
+a short preflight before generation. A clear inability to answer or a complex
+task with a likely defect routes to the stronger local model. Once a signed-in
+user or API-key caller rates that completed answer positively, the same input
+and configuration can reuse the choice for seven days. A newer negative
+rating causes a new preflight. This feature uses local models only and needs
+the usage database to remember choices across restarts.
+
 For existing routing files, remove `rules` and `measured_auto.strategy`.
 Use `veilgate-auto` for automatic OpenAI model selection and
 `provider_selection` for the native chat API.

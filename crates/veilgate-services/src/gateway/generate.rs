@@ -11,6 +11,7 @@ use veilgate_privacy::redaction::StreamRestorer;
 use veilgate_privacy::thinking::{ThinkingFilter, split_thinking};
 use veilgate_providers::provider::{reasoning_text, token_usage};
 use veilgate_providers::{ChatCompletion, ChatRequest as ProviderRequest, ProviderError};
+use veilgate_store::repo::api_keys::Principal;
 
 use crate::health::gateway_error;
 
@@ -30,6 +31,14 @@ pub(super) struct Generated {
 pub(super) enum Item {
     Event(GatewayEvent),
     Done(Generated),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GenerationParameters<'a> {
+    pub options: &'a Map<String, Value>,
+    pub hurry: Option<Duration>,
+    pub principal: &'a Principal,
+    pub request_id: &'a str,
 }
 
 fn provider_failure(error: &ProviderError) -> GatewayError {
@@ -62,16 +71,16 @@ fn with_options(base: &Map<String, Value>, extra: Option<(&str, Value)>) -> Map<
 }
 
 impl GatewayService {
-    pub(super) fn generate(
-        &self,
+    pub(super) fn generate<'a>(
+        &'a self,
         prepared: PreparedChat,
         request: ChatRequest,
         stream: bool,
-        options: Map<String, Value>,
         guard: Option<SharedGuard>,
-        hurry: Option<Duration>,
-    ) -> impl Stream<Item = Result<Item, GatewayError>> + Send + '_ {
+        params: GenerationParameters<'a>,
+    ) -> impl Stream<Item = Result<Item, GatewayError>> + Send + 'a {
         try_stream! {
+            let GenerationParameters { options, hurry, principal, request_id } = params;
             let reasoning = prepared.route.model.reasoning;
             let effort = request.generation_effort();
             let thinking = reasoning.thinking(effort, false);
@@ -92,6 +101,7 @@ impl GatewayService {
                 provider_request.thinking = thinking;
                 provider_request.options = options.clone();
                 provider_request.hurry = hurry;
+                let charge = self.reserve_cloud_charge(&prepared, principal, request_id, &mut provider_request).await?;
                 let mut chunks = prepared
                     .provider
                     .stream(provider_request)
@@ -147,6 +157,9 @@ impl GatewayService {
                         }
                     }
                 }
+                if let Some(charge) = charge {
+                    charge.settle(usage).await;
+                }
                 let tail = filtered.flush();
                 let taken = filtered.take_thinking();
                 if let Some(event) = thought(&taken, show, &prepared.vault, &mut thoughts) {
@@ -178,7 +191,7 @@ impl GatewayService {
             if let Some(toolset) = &toolset {
                 let mut done: Option<ChatCompletion> = None;
                 {
-                    let mut looping = Box::pin(self.tool_loop(&prepared, &request, toolset, thinking, &options, hurry));
+                    let mut looping = Box::pin(self.tool_loop(&prepared, &request, toolset, thinking, params));
                     while let Some(item) = looping.next().await {
                         match item? {
                             ToolItem::Event(event) => yield Item::Event(event),
@@ -193,11 +206,15 @@ impl GatewayService {
                 provider_request.thinking = thinking;
                 provider_request.options = options.clone();
                 provider_request.hurry = hurry;
+                let charge = self.reserve_cloud_charge(&prepared, principal, request_id, &mut provider_request).await?;
                 completion = prepared
                     .provider
                     .complete(provider_request)
                     .await
                     .map_err(|e| provider_failure(&e))?;
+                if let Some(charge) = charge {
+                    charge.settle(completion.usage()).await;
+                }
             }
 
             let Some(message) = completion.message() else {
@@ -243,10 +260,10 @@ impl GatewayService {
         request: &'a ChatRequest,
         toolset: &'a Arc<veilgate_tools::Toolset>,
         thinking: Option<veilgate_core::model::Thinking>,
-        options: &'a Map<String, Value>,
-        hurry: Option<Duration>,
+        params: GenerationParameters<'a>,
     ) -> impl Stream<Item = Result<ToolItem, GatewayError>> + Send + 'a {
         try_stream! {
+            let GenerationParameters { options, hurry, principal, request_id } = params;
             let vault = &prepared.vault;
             let mut messages = prepared.messages.clone();
             let schemas = toolset.schemas();
@@ -263,11 +280,15 @@ impl GatewayService {
                 provider_request.options = with_options(options, extra);
                 // Once a tool ran, no other model can take over.
                 provider_request.hurry = hurry.filter(|_| step == 0);
+                let charge = self.reserve_cloud_charge(prepared, principal, request_id, &mut provider_request).await?;
                 let completion = prepared
                     .provider
                     .complete(provider_request)
                     .await
                     .map_err(|e| provider_failure(&e))?;
+                if let Some(charge) = charge {
+                    charge.settle(completion.usage()).await;
+                }
                 if let Some(usage) = completion.usage() {
                     prompt_tokens += usage.prompt_tokens;
                     completion_tokens += usage.completion_tokens;

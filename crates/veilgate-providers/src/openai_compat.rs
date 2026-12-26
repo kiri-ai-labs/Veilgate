@@ -21,11 +21,15 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const CONNECT_TIMEOUT: f64 = 5.0;
 const MAX_RETRY_DELAY: f64 = 8.0;
 const MAX_RETRY_AFTER: f64 = 60.0;
-const NOT_TAKEN: [&str; 12] = [
+const THINKING_PARAMETERS: [&str; 6] = [
     "chat_template",
     "extra_body",
     "enable_thinking",
     "reasoning_effort",
+    "/no_think",
+    "/think",
+];
+const PARAMETER_REJECTIONS: [&str; 8] = [
     "unexpected keyword",
     "unrecognized",
     "unknown",
@@ -39,11 +43,14 @@ fn rejected_thinking(error: &ProviderError) -> bool {
     let ProviderError::Status { status, .. } = error else {
         return false;
     };
-    if matches!(status, 400 | 422) {
-        return true;
-    }
     let message = error.to_string().to_lowercase();
-    matches!(status, 500 | 501) && NOT_TAKEN.iter().any(|w| message.contains(w))
+    matches!(status, 400 | 422 | 500 | 501)
+        && THINKING_PARAMETERS
+            .iter()
+            .any(|field| message.contains(field))
+        && PARAMETER_REJECTIONS
+            .iter()
+            .any(|reason| message.contains(reason))
 }
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -269,9 +276,10 @@ impl OpenAiCompatibleProvider {
         options: &Map<String, Value>,
     ) -> Result<reqwest::Response, ProviderError> {
         let model = request.model.as_str();
-        let retries = match request.hurry {
-            Some(_) => 0,
-            None => self.client.max_retries,
+        let retries = if request.single_attempt || request.hurry.is_some() {
+            0
+        } else {
+            self.client.max_retries
         };
         let post = async |temperature| {
             let body = request_body(model, messages, temperature, options);
@@ -290,7 +298,7 @@ impl OpenAiCompatibleProvider {
                     status: 400,
                     message,
                     ..
-                }) if message.to_lowercase().contains("temperature") => {
+                }) if !request.single_attempt && message.to_lowercase().contains("temperature") => {
                     Self::lock(&self.no_temperature).insert(model.to_string());
                 }
                 other => return other,
@@ -321,7 +329,9 @@ impl OpenAiCompatibleProvider {
                             .insert(model.to_string(), way.name.to_string());
                         return Ok(response);
                     }
-                    Err(error) if rejected_thinking(&error) => last = Some(error),
+                    Err(error) if !request.single_attempt && rejected_thinking(&error) => {
+                        last = Some(error)
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -452,15 +462,36 @@ impl Provider for OpenAiCompatibleProvider {
         let mut options = request.options.clone();
         options.insert("stream".into(), json!(true));
         options.insert("stream_options".into(), json!({"include_usage": true}));
-        let begun = self.create(&request, &options);
-        let response = match request.hurry {
-            None => begun.await?,
-            Some(limit) => tokio::time::timeout(limit, begun).await.map_err(|_| {
-                let seconds = limit.as_secs_f64();
-                ProviderError::Timeout(format!("nothing came within {seconds} seconds"))
-            })??,
+        let Some(limit) = request.hurry else {
+            return self.create(&request, &options).await.map(chunk_stream);
         };
-        Ok(chunk_stream(response))
+        tokio::time::timeout(limit, async {
+            let response = self.create(&request, &options).await?;
+            let mut stream = chunk_stream(response);
+            let mut opening = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                let started = chunk.content().is_some_and(|text| !text.is_empty())
+                    || !chunk.reasoning().is_empty()
+                    || chunk.finish_reason().is_some()
+                    || chunk
+                        .delta()
+                        .and_then(|delta| delta.get("tool_calls"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| !calls.is_empty());
+                opening.push(Ok(chunk));
+                if started {
+                    break;
+                }
+            }
+            let opened: ChunkStream = Box::pin(futures_util::stream::iter(opening).chain(stream));
+            Ok(opened)
+        })
+        .await
+        .map_err(|_| {
+            let seconds = limit.as_secs_f64();
+            ProviderError::Timeout(format!("nothing came within {seconds} seconds"))
+        })?
     }
 
     async fn embed(

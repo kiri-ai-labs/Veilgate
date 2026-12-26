@@ -38,6 +38,7 @@ async fn stats_totals_savings_daily_and_feedback() {
         }),
         record("c", |r| {
             r.status = "error".into();
+            r.provider = Some("local".into());
             r.error = Some("ProviderOutage".into());
         }),
         record("old", |r| {
@@ -76,6 +77,15 @@ async fn stats_totals_savings_daily_and_feedback() {
         .map(|day| day["requests"].as_i64().unwrap())
         .sum();
     assert_eq!(daily, 3);
+    for field in ["completed_local", "completed_cloud"] {
+        let completed: i64 = stats["daily"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|day| day[field].as_i64().unwrap())
+            .sum();
+        assert_eq!(completed, 1);
+    }
     let rules: std::collections::HashMap<String, i64> = stats["rules"]
         .as_array()
         .unwrap()
@@ -259,6 +269,23 @@ async fn reads_and_feedback_are_scoped() {
 }
 
 #[tokio::test]
+async fn concurrent_feedback_updates_succeed_on_a_file_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("feedback.sqlite");
+    let usage = Store::open(path.to_str().unwrap()).await.unwrap();
+    usage.record(&UsageRecord::new("answer")).await.unwrap();
+
+    let mut updates = tokio::task::JoinSet::new();
+    for rating in [1, -1].into_iter().cycle().take(32) {
+        let usage = usage.clone();
+        updates.spawn(async move { usage.set_feedback("answer", rating, Scope::default()).await });
+    }
+    while let Some(result) = updates.join_next().await {
+        assert!(result.unwrap().unwrap());
+    }
+}
+
+#[tokio::test]
 async fn receptions_tell_what_became_of_each_answer() {
     let store = Store::memory().await.unwrap();
     for (id, task, key) in [
@@ -303,4 +330,61 @@ async fn receptions_tell_what_became_of_each_answer() {
     assert!((rated.age_days - 2.5).abs() < 0.01);
     assert_eq!(rated.first_text_ms, Some(120.0));
     assert!(store.receptions(1.0, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cloud_reservations_are_atomic_and_reconcile_with_recorded_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.db");
+    let store = Store::open(path.to_str().unwrap()).await.unwrap();
+    let scope = Scope {
+        api_key_id: Some("a"),
+        user_id: Some("u"),
+    };
+    let limit = Some(1.0);
+
+    let (first, second) = tokio::join!(
+        store.reserve_cloud_charge("c1", "r1", scope, 0.75, limit, limit),
+        store.reserve_cloud_charge("c2", "r2", scope, 0.75, limit, limit),
+    );
+    let first = first.unwrap();
+    assert_ne!(first, second.unwrap());
+    let (charge_id, request_id) = if first { ("c1", "r1") } else { ("c2", "r2") };
+    assert_eq!(store.month_spend("a").await.unwrap(), 0.75);
+    assert_eq!(store.user_month_spend("u").await.unwrap(), 0.75);
+    let other = Scope {
+        api_key_id: Some("b"),
+        user_id: None,
+    };
+    assert!(
+        !store
+            .reserve_cloud_charge("c3", "r3", other, 0.5, limit, limit)
+            .await
+            .unwrap()
+    );
+
+    store.settle_cloud_charge(charge_id, 0.25).await.unwrap();
+    let summary = store.cloud_charges_for(request_id).await.unwrap();
+    assert_eq!(summary, Some((0.25, false)));
+    store
+        .record(&record(request_id, |row| {
+            row.api_key_id = Some("a".into());
+            row.user_id = Some("u".into());
+            row.cost_usd = 0.25;
+        }))
+        .await
+        .unwrap();
+    assert_eq!(store.month_spend("a").await.unwrap(), 0.25);
+    assert_eq!(store.site_month_spend().await.unwrap(), 0.25);
+    assert!(
+        store
+            .reserve_cloud_charge("c3", "r3", other, 0.5, limit, limit)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.cloud_charges_for("r3").await.unwrap(),
+        Some((0.5, true))
+    );
+    assert_eq!(store.site_month_spend().await.unwrap(), 0.75);
 }

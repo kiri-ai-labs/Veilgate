@@ -37,8 +37,26 @@ pub fn user_texts(messages: &[ChatMessage]) -> Vec<String> {
     texts_of_roles(messages, &["user"])
 }
 
-pub fn analysis_texts(messages: &[ChatMessage]) -> Vec<String> {
-    texts_of_roles(messages, &["user", "system"])
+/// Only plain text is covered by message analysis and redaction.
+pub fn has_unscanned_payload(messages: &[ChatMessage]) -> bool {
+    messages.iter().any(|message| {
+        !message.extra.is_empty()
+            || !matches!(
+                message.role.as_str(),
+                "user" | "assistant" | "system" | "developer" | "tool"
+            )
+            || match &message.content {
+                Value::String(_) | Value::Null => false,
+                Value::Array(parts) => parts.iter().any(|part| {
+                    !part.as_object().is_some_and(|part| {
+                        part.len() == 2
+                            && part.get("type").and_then(Value::as_str) == Some("text")
+                            && part.get("text").is_some_and(Value::is_string)
+                    })
+                }),
+                _ => true,
+            }
+    })
 }
 
 fn texts_of_roles(messages: &[ChatMessage], roles: &[&str]) -> Vec<String> {

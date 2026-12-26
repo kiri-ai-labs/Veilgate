@@ -171,6 +171,8 @@ pub struct ChatRequest {
     /// Set while another model can take over: it is asked once, and a stream
     /// has to begin within this time.
     pub hurry: Option<Duration>,
+    /// The gateway reserved budget for exactly one upstream request.
+    pub single_attempt: bool,
 }
 
 impl ChatRequest {
@@ -182,6 +184,7 @@ impl ChatRequest {
             thinking: None,
             options: Map::new(),
             hurry: None,
+            single_attempt: false,
         }
     }
 }

@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use veilgate_config::settings::Settings;
 use veilgate_core::error::GatewayError;
 use veilgate_core::message::ChatMessage;
-use veilgate_privacy::analyzer::{analysis_messages, parse_analysis};
+use veilgate_core::usage::TokenUsage;
+use veilgate_privacy::analyzer::{analysis_messages, is_validated_chinese_name, parse_analysis};
 use veilgate_privacy::pii::redact_personal_data;
 use veilgate_privacy::schemas::RequestAnalysis;
 use veilgate_providers::provider::reasoning_text;
@@ -42,7 +43,11 @@ pub struct RequestAnalyzer {
     /// How long a model may take while another one is left.
     hurry: Duration,
     health: Arc<Health>,
+    name_recheck: bool,
 }
+
+const NAME_RECHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const NAME_RECHECK_REMINDER: &str = "\nName focus: a placeholder such as [EMAIL] or [PHONE] beside a human name does not remove the name; still report the name. People acting as actors, assignees, contacts, recipients or reviewers in ordinary task prose count as names. Organizations, places and public codes do not.\nExample input: 請把會議紀錄寄給王小明 [EMAIL]\nExample output: {\"contains_personal_data\": true, \"personal_data_types\": [\"person_name\", \"email\"], \"personal_data_values\": [\"王小明\"]}";
 
 impl RequestAnalyzer {
     pub fn new(
@@ -55,6 +60,7 @@ impl RequestAnalyzer {
             max_tokens: Some(settings.analysis_max_tokens).filter(|max| *max > 0),
             hurry: Duration::from_secs_f64(settings.fallback_after_seconds),
             health,
+            name_recheck: settings.analysis_name_recheck,
         }
     }
 }
@@ -62,7 +68,8 @@ impl RequestAnalyzer {
 #[async_trait]
 impl Analyzer for RequestAnalyzer {
     async fn analyze(&self, user_input: &str) -> Result<RequestAnalysis, GatewayError> {
-        self.complete_analysis(user_input, None).await
+        let primary = self.complete_analysis(user_input, None, None).await?;
+        Ok(self.with_recheck(user_input, primary).await)
     }
 
     async fn analyze_with_intent(
@@ -70,15 +77,65 @@ impl Analyzer for RequestAnalyzer {
         user_input: &str,
         intent: &IntentInput,
     ) -> Result<RequestAnalysis, GatewayError> {
-        self.complete_analysis(user_input, Some(intent)).await
+        let primary = self
+            .complete_analysis(user_input, Some(intent), None)
+            .await?;
+        Ok(self.with_recheck(user_input, primary).await)
     }
 }
 
 impl RequestAnalyzer {
+    async fn with_recheck(
+        &self,
+        user_input: &str,
+        mut primary: RequestAnalysis,
+    ) -> RequestAnalysis {
+        let named = |types: &[String]| types.iter().any(|t| t == "person_name");
+        if !self.name_recheck
+            || !user_input
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+            || named(&primary.personal_data_types)
+            || primary
+                .personal_data_values
+                .iter()
+                .any(|v| is_validated_chinese_name(v))
+        {
+            return primary;
+        }
+        let Ok(Ok(second)) = tokio::time::timeout(
+            NAME_RECHECK_TIMEOUT,
+            self.complete_analysis(user_input, None, Some(NAME_RECHECK_REMINDER)),
+        )
+        .await
+        else {
+            return primary;
+        };
+        primary.usage = match (primary.usage, second.usage) {
+            (Some(a), Some(b)) => Some(TokenUsage {
+                prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+                completion_tokens: a.completion_tokens + b.completion_tokens,
+                total_tokens: a.total_tokens + b.total_tokens,
+            }),
+            (a, b) => a.or(b),
+        };
+        for value in second.personal_data_values {
+            if is_validated_chinese_name(&value) && !primary.personal_data_values.contains(&value) {
+                primary.personal_data_values.push(value);
+                primary.contains_personal_data = true;
+                if !named(&primary.personal_data_types) {
+                    primary.personal_data_types.push("person_name".into());
+                }
+            }
+        }
+        primary
+    }
+
     async fn complete_analysis(
         &self,
         user_input: &str,
         intent: Option<&IntentInput>,
+        reminder: Option<&str>,
     ) -> Result<RequestAnalysis, GatewayError> {
         let mut messages = analysis_messages(user_input);
         if let Some(intent) = intent
@@ -106,6 +163,11 @@ impl RequestAnalyzer {
                 input["privacy_input"] = messages[1].content.clone();
             }
             messages[1].content = Value::String(input.to_string());
+        }
+        if let Some(reminder) = reminder
+            && let Some(system) = messages[0].content.as_str()
+        {
+            messages[0].content = Value::String(format!("{system}{reminder}"));
         }
         let (ready, resting) = self.health.sorted(&self.models, |(route, _)| route);
         let others = ready.len();
