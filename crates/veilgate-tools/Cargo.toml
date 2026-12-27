@@ -8,7 +8,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-veilgate-core = { path = "../veilgate-core" }
 veilgate-config = { path = "../veilgate-config" }
 veilgate-store = { path = "../veilgate-store" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "charset"] }
@@ -40,7 +39,4 @@ name = "mcp_demo_server"
 required-features = ["demo"]
 
 [dev-dependencies]
-tempfile = "3"
-axum = { workspace = true }
-tokio-util = "0.7"
 veilgate-tools = { path = ".", features = ["demo"] }

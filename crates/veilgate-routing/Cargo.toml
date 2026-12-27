@@ -11,7 +11,6 @@ workspace = true
 veilgate-core = { path = "../veilgate-core" }
 veilgate-config = { path = "../veilgate-config" }
 veilgate-privacy = { path = "../veilgate-privacy" }
-thiserror = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 

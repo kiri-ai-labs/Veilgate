@@ -23,8 +23,8 @@ features = [
   "Window", "Document", "Crypto", "VisibilityState", "Element", "Node", "NodeList", "DomRect", "ScrollToOptions", "ScrollBehavior", "HtmlElement", "HtmlInputElement", "HtmlCanvasElement", "HtmlImageElement", "HtmlDialogElement", "PointerEvent", "CanvasRenderingContext2d",
   "Storage", "StorageEvent", "Location", "History", "Headers", "Request", "RequestInit", "Response", "AbortController", "AbortSignal",
   "ReadableStream", "ReadableStreamDefaultReader", "Blob", "BlobPropertyBag", "Url", "UrlSearchParams",
-  "Crypto", "Clipboard", "Navigator", "File", "FileList", "FileReader", "MediaQueryList", "MediaQueryListEvent", "DomTokenList", "Event", "EventTarget",
-  "css", "CssStyleDeclaration", "TextDecoder", "console"
+  "Navigator", "MediaQueryList", "MediaQueryListEvent", "DomTokenList", "Event", "EventTarget",
+  "css", "CssStyleDeclaration", "console"
 ]
 
 [profile.release]

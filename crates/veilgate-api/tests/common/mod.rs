@@ -26,7 +26,6 @@ pub struct FakeProvider {
     pub error: Mutex<Option<ProviderError>>,
     pub calls: Mutex<Vec<ProviderRequest>>,
     pub chunks: Mutex<Vec<Value>>,
-    pub locality: Locality,
 }
 
 impl FakeProvider {
@@ -42,14 +41,7 @@ impl FakeProvider {
             error: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             chunks: Mutex::new(Vec::new()),
-            locality: Locality::Local,
         })
-    }
-
-    pub fn failing(error: ProviderError) -> Arc<Self> {
-        let provider = Self::new();
-        *provider.error.lock().unwrap() = Some(error);
-        provider
     }
 
     pub fn calls(&self) -> Vec<ProviderRequest> {
@@ -72,7 +64,7 @@ impl Provider for FakeProvider {
     }
 
     fn locality(&self) -> Locality {
-        self.locality
+        Locality::Local
     }
 
     async fn complete(&self, request: ProviderRequest) -> Result<ChatCompletion, ProviderError> {
@@ -115,14 +107,6 @@ impl Provider for FakeProvider {
 
 pub fn text_chunk(text: &str) -> Value {
     json!({"model": "streamed-model", "usage": null, "choices": [{"delta": {"content": text}}]})
-}
-
-pub fn usage_chunk(completion_tokens: u64) -> Value {
-    json!({
-        "model": "streamed-model",
-        "usage": {"prompt_tokens": 3, "completion_tokens": completion_tokens, "total_tokens": 3 + completion_tokens},
-        "choices": [],
-    })
 }
 
 pub fn analysis(contains_personal_data: bool) -> RequestAnalysis {

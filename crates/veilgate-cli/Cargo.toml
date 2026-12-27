@@ -21,7 +21,6 @@ veilgate-privacy = { path = "../veilgate-privacy" }
 serde_json = { workspace = true }
 serde = { workspace = true }
 axum = { workspace = true }
-futures-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
